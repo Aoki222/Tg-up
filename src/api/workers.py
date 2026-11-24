@@ -25,11 +25,16 @@ def snapshot_workers(scheduler, session_pool, disabled, user_accounts=None) -> l
         queue_size = 0
         in_flight = 0
         accepting = False
+        duty_phase = "off"
+        duty_rest_seconds = 0
         if worker is not None:
             remaining = max(0.0, worker.flood_wait_until - time.monotonic())
             queue_size = worker.task_queue.qsize()
             in_flight = len(worker.background_tasks)
             accepting = worker.is_accepting()
+            phase_of = getattr(scheduler, "duty_phase", None)
+            if kind == "bot" and callable(phase_of):
+                duty_phase, duty_rest_seconds = phase_of(name)
         client = session_pool.clients.get(name)
         connected = client is not None and bool(getattr(client, "is_connected", lambda: False)())
         reconnect = session_pool.reconnect_snapshot(name)
@@ -47,6 +52,8 @@ def snapshot_workers(scheduler, session_pool, disabled, user_accounts=None) -> l
                 "flood_wait_seconds": round(remaining, 1),
                 "queue_size": queue_size,
                 "in_flight": in_flight,
+                "duty": duty_phase,
+                "duty_rest_seconds": duty_rest_seconds,
                 **reconnect,
             }
         )

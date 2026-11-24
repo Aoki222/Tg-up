@@ -106,6 +106,20 @@ export interface Worker {
   kind?: string;
   upload?: boolean;
   closed?: boolean;
+  duty?: string;
+  duty_rest_seconds?: number;
+}
+
+export interface DutyState {
+  enabled: boolean;
+  active_count: number;
+  shift_seconds: number;
+  rest_seconds: number;
+  phase: string;
+  shift_remaining_seconds: number;
+  active: string[];
+  next_rest_seconds: number;
+  clock_started: boolean;
 }
 
 export interface SuccessRecord {
@@ -213,6 +227,17 @@ export class World {
   identity: Identity = { api_id: 123456, api_hash_masked: "abc***", configured: true };
   identityPuts: { api_id: number; api_hash: string }[] = [];
   workers: Worker[] = [worker({ name: "worker_1" })];
+  duty: DutyState = {
+    enabled: false,
+    active_count: 3,
+    shift_seconds: 480,
+    rest_seconds: 480,
+    phase: "off",
+    shift_remaining_seconds: 0,
+    active: [],
+    next_rest_seconds: 0,
+    clock_started: false,
+  };
   unmatched: { id: number; file_path: string; file_name: string; folder_name: string | null; file_size: number; discovered_at: string | null }[] = [];
   board: BoardTask[] = [];
   failed: BoardTask[] = [];
@@ -365,7 +390,28 @@ async function dispatch(route: Route, world: World): Promise<void> {
     return;
   }
   if (path === "/api/workers" && method === "GET") {
-    await json(route, { items: world.workers });
+    await json(route, { items: world.workers, duty: world.duty });
+    return;
+  }
+  if (path === "/api/workers/duty" && method === "PUT") {
+    const body = asRecord(readJson(route));
+    const enabled = body.enabled === true;
+    const active = world.workers.filter((item) => item.kind === "bot" && item.enabled).map((item) => item.name);
+    world.duty = {
+      enabled,
+      active_count: Number(body.active_count) || 3,
+      shift_seconds: Number(body.shift_seconds) || 0,
+      rest_seconds: Number(body.rest_seconds) || 0,
+      phase: enabled ? "active" : "off",
+      shift_remaining_seconds: enabled ? Number(body.shift_seconds) || 0 : 0,
+      active: enabled ? active : [],
+      next_rest_seconds: 0,
+      clock_started: false,
+    };
+    world.workers = world.workers.map((item) =>
+      item.kind === "bot" ? { ...item, duty: enabled ? "active" : "off", duty_rest_seconds: 0 } : item,
+    );
+    await json(route, world.duty);
     return;
   }
   const workerAction = path.match(/^\/api\/workers\/([^/]+)\/(disable|enable)$/);

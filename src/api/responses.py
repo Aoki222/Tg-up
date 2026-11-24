@@ -123,6 +123,10 @@ class SettingsPublicModel(_Loose):
     upload_timeout_seconds: int
     assigned_timeout_seconds: int
     stable_timeout_seconds: float
+    bot_duty_enabled: bool = False
+    bot_duty_active: int = 3
+    bot_duty_shift_seconds: int = 480
+    bot_duty_rest_seconds: int = 480
     watch_extensions: list[str]
     routes: list[RoutePublicModel]
     chats: list[ChatPublicModel]

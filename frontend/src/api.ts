@@ -15,6 +15,7 @@ import { t } from "./i18n";
 import type {
   BoardTask,
   BoardSnapshot,
+  BotDutyStatus,
   FolderRouteItem,
   FsNode,
   ManualDispatchPayload,
@@ -134,9 +135,46 @@ apiClient.interceptors.response.use(
 /**
  * 拉取当前所有已挂载的 Worker 状态快照列表
  */
+export function normalizeDuty(raw: Partial<BotDutyStatus> | null | undefined): BotDutyStatus {
+  const activeCount = Number(raw?.active_count);
+  const shift = Number(raw?.shift_seconds);
+  const rest = Number(raw?.rest_seconds);
+  const enabled = raw?.enabled === true;
+  return {
+    enabled,
+    active_count: Number.isFinite(activeCount) && activeCount >= 1 ? Math.min(64, Math.floor(activeCount)) : 3,
+    shift_seconds: Number.isFinite(shift) && shift >= 0 ? Math.min(86400, Math.floor(shift)) : 480,
+    rest_seconds: Number.isFinite(rest) && rest >= 0 ? Math.min(86400, Math.floor(rest)) : 480,
+    phase: typeof raw?.phase === "string" && raw.phase ? raw.phase : enabled ? "waiting" : "off",
+    shift_remaining_seconds: Math.max(0, Math.floor(Number(raw?.shift_remaining_seconds) || 0)),
+    active: Array.isArray(raw?.active) ? raw.active.map((name) => String(name)) : [],
+    next_rest_seconds: Math.max(0, Math.floor(Number(raw?.next_rest_seconds) || 0)),
+    clock_started: raw?.clock_started === true,
+  };
+}
+
 export async function fetchWorkers(): Promise<WorkerSnapshot[]> {
   const res = await apiClient.get<{ items: WorkerSnapshot[] }>("/api/workers");
   return res.data.items;
+}
+
+/** 席位列表和轮换状态一次取回。旧接口没有 duty 时按关闭处理。 */
+export async function fetchWorkerPanel(): Promise<{ items: WorkerSnapshot[]; duty: BotDutyStatus }> {
+  const res = await apiClient.get<{ items?: WorkerSnapshot[]; duty?: Partial<BotDutyStatus> }>("/api/workers");
+  return {
+    items: res.data.items ?? [],
+    duty: normalizeDuty(res.data.duty),
+  };
+}
+
+export async function saveBotDuty(payload: {
+  enabled: boolean;
+  active_count: number;
+  shift_seconds: number;
+  rest_seconds: number;
+}): Promise<BotDutyStatus> {
+  const res = await apiClient.put<Partial<BotDutyStatus>>("/api/workers/duty", payload);
+  return normalizeDuty({ ...payload, ...res.data, enabled: res.data.enabled ?? payload.enabled });
 }
 
 /**

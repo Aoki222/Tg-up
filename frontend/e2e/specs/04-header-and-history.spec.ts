@@ -54,8 +54,20 @@ test("Worker 计数和禁用", async ({ page, world }) => {
   await expect(dialog.locator(".item").filter({ hasText: "worker_1" }).getByRole("button", { name: "Join upload" })).toBeVisible();
   await expect(dialog.locator(".item").filter({ hasText: "worker_2" }).getByText("Hold", { exact: true })).toBeVisible();
 
+  await expect(dialog.getByRole("heading", { name: "Bot rotation" })).toBeVisible();
+  await dialog.locator(".duty-grid input").first().fill("2");
+  await dialog.getByRole("button", { name: "Rotate bots" }).click();
+  await dialog.getByRole("button", { name: "Apply" }).click();
+  await expect(page.locator(".el-message--success").filter({ hasText: "Rotation saved" })).toBeVisible();
+  await expect(dialog).toContainText("On duty: worker_2");
+  await expect(dialog.locator(".item").filter({ hasText: "worker_2" }).getByText("On duty", { exact: true })).toBeVisible();
+  expect(world.duty.enabled).toBe(true);
+  expect(world.duty.active_count).toBe(2);
+  expect(world.duty.shift_seconds).toBe(480);
+  expect(world.duty.rest_seconds).toBe(480);
+
   await dialog.locator(".item").filter({ hasText: "worker_2" }).getByRole("button", { name: "Disable" }).click();
-  await expect(page.locator(".el-message--success")).toContainText("Disabled worker_2");
+  await expect(page.locator(".el-message--success").filter({ hasText: "Disabled worker_2" })).toBeVisible();
   await expect(dialog.locator(".item").filter({ hasText: "worker_2" }).locator(".status-label")).toHaveText("Disabled");
   await expect(page.locator(".worker-chip-count")).toHaveText("0/1");
 });

@@ -123,6 +123,10 @@ class SettingsPayload(BaseModel):
     upload_timeout_seconds: int = Field(default=1200, ge=30)
     assigned_timeout_seconds: int = Field(default=600, ge=30)
     stable_timeout_seconds: float = Field(default=1800, ge=1)
+    bot_duty_enabled: bool = False
+    bot_duty_active: int = Field(default=3, ge=1, le=64)
+    bot_duty_shift_seconds: int = Field(default=480, ge=0, le=86400)
+    bot_duty_rest_seconds: int = Field(default=480, ge=0, le=86400)
     watch_extensions: list[str] | None = None
     video_extensions: list[str] | None = None
     routes: list[FolderRoutePayload] = Field(default_factory=list)

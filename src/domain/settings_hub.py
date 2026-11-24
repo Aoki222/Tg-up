@@ -83,6 +83,10 @@ def render_upload_toml(payload: dict) -> str:
         f"auto_slice = {'true' if payload.get('auto_slice') else 'false'}\n"
         f"schedule_order = {_toml_string(canonical_schedule_order(payload.get('schedule_order')))}\n"
         "concurrency = 1\n"
+        f"bot_duty_enabled = {'true' if _as_bool(payload.get('bot_duty_enabled'), False) else 'false'}\n"
+        f"bot_duty_active = {_bounded_int(payload.get('bot_duty_active'), 3, 1, 64)}\n"
+        f"bot_duty_shift_seconds = {_bounded_int(payload.get('bot_duty_shift_seconds'), 480, 0, 86400)}\n"
+        f"bot_duty_rest_seconds = {_bounded_int(payload.get('bot_duty_rest_seconds'), 480, 0, 86400)}\n"
         f"max_retries = {max(1, int(payload.get('max_retries', 3)))}\n"
         f"upload_timeout_seconds = {max(1, int(payload.get('upload_timeout_seconds', 1200)))}\n"
         f"assigned_timeout_seconds = {max(1, int(payload.get('assigned_timeout_seconds', 600)))}\n"
@@ -525,6 +529,16 @@ def _as_drive_folders(data: dict) -> tuple[DriveFolder, ...]:
     return tuple(folders)
 
 
+def _bounded_int(raw: object, default: int, low: int, high: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return min(high, max(low, value))
+
+
 def _as_bool(raw: object, default: bool) -> bool:
     if raw is None:
         return default
@@ -578,6 +592,10 @@ def load_upload_settings(config_path: Path, project_dir: Path) -> UploadSettings
         grid_layout=str(data.get("grid_layout") or "3x5"),
         grid_timestamp=_as_bool(data.get("grid_timestamp"), True),
         grid_metadata=_as_bool(data.get("grid_metadata"), True),
+        bot_duty_enabled=_as_bool(data.get("bot_duty_enabled"), False),
+        bot_duty_active=_bounded_int(data.get("bot_duty_active"), 3, 1, 64),
+        bot_duty_shift_seconds=_bounded_int(data.get("bot_duty_shift_seconds"), 480, 0, 86400),
+        bot_duty_rest_seconds=_bounded_int(data.get("bot_duty_rest_seconds"), 480, 0, 86400),
     )
 
 
@@ -655,6 +673,10 @@ class SettingsHub:
             "grid_layout": settings.grid_layout,
             "grid_timestamp": settings.grid_timestamp,
             "grid_metadata": settings.grid_metadata,
+            "bot_duty_enabled": settings.bot_duty_enabled,
+            "bot_duty_active": settings.bot_duty_active,
+            "bot_duty_shift_seconds": settings.bot_duty_shift_seconds,
+            "bot_duty_rest_seconds": settings.bot_duty_rest_seconds,
             "caption_template": settings.caption_template,
             "topic_creation_enabled": settings.topic_creation_enabled,
             "after_success": settings.after_success.value,

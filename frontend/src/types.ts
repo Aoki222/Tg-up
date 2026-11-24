@@ -121,6 +121,10 @@ export interface WorkerSnapshot {
   queue_size: number;
   /** 该 Worker 当前并发正在传输中的任务数 */
   in_flight: number;
+  /** 轮换打开时：active 当班，closing 交班，resting 休息，standby 候班，off 未参与。 */
+  duty?: "off" | "active" | "closing" | "resting" | "standby" | string;
+  /** 休息剩余秒数。不在休息时为 0。 */
+  duty_rest_seconds?: number;
   /** 是否正处于网络断线自动重连循环中 */
   reconnecting: boolean;
   /** 当前已尝试的重连次数 */
@@ -286,6 +290,24 @@ export interface UploadConfig {
   routes: FolderRouteItem[];
   chats: ChatAliasItem[];
   drive_folders: DriveFolderItem[];
+  /** 机器人轮换。缺省时后端按关闭处理。 */
+  bot_duty_enabled?: boolean;
+  bot_duty_active?: number;
+  bot_duty_shift_seconds?: number;
+  bot_duty_rest_seconds?: number;
+}
+
+/** 机器人轮换的当前配置和这一班的状态。 */
+export interface BotDutyStatus {
+  enabled: boolean;
+  active_count: number;
+  shift_seconds: number;
+  rest_seconds: number;
+  phase: "off" | "active" | "closing" | "waiting" | string;
+  shift_remaining_seconds: number;
+  active: string[];
+  next_rest_seconds: number;
+  clock_started: boolean;
 }
 
 // ── Session 授权登录交互类型 ───────────────────────────────────

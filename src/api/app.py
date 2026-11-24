@@ -86,6 +86,8 @@ def create_api(
     chat_resolver=None,
     topic_admin=None,
     ingestor=None,
+    duty_status=None,
+    refresh_duty=None,
 ) -> FastAPI:
     """workers_provider / settings_hub 由 Application 注入，避免 API 层 import Worker。"""
     app = FastAPI(title="Tg-up", version="0.1.0")
@@ -109,6 +111,8 @@ def create_api(
     app.state.chat_resolver = chat_resolver
     app.state.topic_admin = topic_admin
     app.state.ingestor = ingestor
+    app.state.duty_status = duty_status
+    app.state.refresh_duty = refresh_duty
     app.state.apply_credentials = None
     app.state.stream_tickets = StreamTickets()
     initial = load_telegram_credentials(config.PROJECT_DIR)

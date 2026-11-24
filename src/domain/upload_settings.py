@@ -103,4 +103,12 @@ class UploadSettings:
     grid_timestamp: bool = True
     # 顶部是否显示视频信息横幅
     grid_metadata: bool = True
+    # 机器人轮换。关掉时所有在线 bot 一起接活。
+    bot_duty_enabled: bool = False
+    # 同时接新任务的 bot 数量。
+    bot_duty_active: int = 3
+    # 这一班从接到文件开始，至少过这么久才不再派新任务。
+    bot_duty_shift_seconds: int = 480
+    # 下班后至少休息这么久，才可以再进下一班。
+    bot_duty_rest_seconds: int = 480
 

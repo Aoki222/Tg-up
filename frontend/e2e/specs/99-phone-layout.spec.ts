@@ -101,7 +101,17 @@ test("手机宽度下列表自己滚动，顶栏和底栏不动", async ({ page,
 
   await page.getByRole("button", { name: "Accounts", exact: true }).click();
   await expect(page.locator(".phone-panel-head").getByRole("heading", { name: "Workers", exact: true })).toBeVisible();
-  await expect.poll(() => page.locator(".phone-panel-body").evaluate((el) => getComputedStyle(el).overflowY)).toBe("auto");
+  const workersBody = page.locator(".phone-panel-body");
+  await expect.poll(() => workersBody.evaluate((el) => getComputedStyle(el).overflowY)).toBe("auto");
+  const duty = workersBody.locator(".duty");
+  await expect(duty.getByRole("heading", { name: "Bot rotation" })).toBeVisible();
+  await duty.getByRole("button", { name: "Rotate bots" }).click();
+  await expect(duty.getByRole("button", { name: "Apply" })).toBeEnabled();
+  const dutyFit = await workersBody.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(dutyFit.scrollWidth).toBeLessThanOrEqual(dutyFit.clientWidth + 1);
 
   await page.getByRole("button", { name: "More", exact: true }).click();
   await page.locator(".phone-more-list").getByRole("button", { name: "Settings" }).click();

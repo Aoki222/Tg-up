@@ -61,6 +61,7 @@ from ..logger import get_logger
 from ..utils.sender_pool import SenderPool
 from ..utils.topic_creactor import TopicCreator
 from .discover import FolderWatcher, iter_existing_files, iter_existing_files_many
+from .schedule.duty import idle_duty_public
 from .ingest import FileIngestor, PreviewJob, PreviewPool
 from .schedule import UploadScheduler
 from .slicer import SliceService
@@ -579,6 +580,24 @@ class UploaderApplication:
                 self._scheduler, self._session_pool, self._disabled, self._user_accounts
             )
 
+        def duty_status() -> dict:
+            scheduler = self._scheduler
+            if scheduler is None:
+                return idle_duty_public()
+            return scheduler.duty_public()
+
+        async def refresh_duty() -> dict:
+            scheduler = self._scheduler
+            if scheduler is None:
+                return idle_duty_public()
+            counts: dict[str, int] = {}
+            if self._repository is not None:
+                counts = await self._repository.count_active_by_workers()
+            scheduler.apply_duty(counts)
+            if scheduler.is_running:
+                scheduler.request_reschedule()
+            return scheduler.duty_public()
+
         api = create_api(
             self.progress_hub,
             workers_provider,
@@ -597,6 +616,8 @@ class UploaderApplication:
             restart_process=self.request_restart,
             chats_provider=self._list_chats,
             chats_sync=self._sync_chats,
+            duty_status=duty_status,
+            refresh_duty=refresh_duty,
             chat_resolver=self._resolve_chat_title,
             topic_admin=TopicAdmin(self._user_client, self._settings_hub),
             ingestor=self._ingestor,

@@ -4,15 +4,53 @@ from __future__ import annotations
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi import Path as FastPath
+from pydantic import BaseModel, Field
 
 from ..app_auth import require_token
 
 
+class DutyPayload(BaseModel):
+    enabled: bool = False
+    active_count: int = Field(default=3, ge=1, le=64)
+    shift_seconds: int = Field(default=480, ge=0, le=86400)
+    rest_seconds: int = Field(default=480, ge=0, le=86400)
+
+
 def register(app: FastAPI) -> None:
-    # 当前已加载的 Session Worker：在线、队列、限流、是否禁用。
+    # 当前已加载的 Session Worker：在线、队列、限流、是否禁用，以及机器人轮换。
     @app.get("/api/workers")
     async def workers() -> dict:
-        return {"items": app.state.workers_provider()}
+        payload = app.state.workers_provider()
+        items = payload if isinstance(payload, list) else []
+        body: dict = {"items": items}
+        duty_status = getattr(app.state, "duty_status", None)
+        if callable(duty_status):
+            body["duty"] = duty_status()
+        return body
+
+    @app.put("/api/workers/duty", dependencies=[Depends(require_token)])
+    async def put_duty(payload: DutyPayload) -> dict:
+        hub = app.state.settings_hub
+        if hub is None:
+            raise HTTPException(status_code=503, detail="配置服务未就绪")
+
+        def apply(current: dict) -> None:
+            current["bot_duty_enabled"] = payload.enabled
+            current["bot_duty_active"] = payload.active_count
+            current["bot_duty_shift_seconds"] = payload.shift_seconds
+            current["bot_duty_rest_seconds"] = payload.rest_seconds
+
+        hub.mutate(apply)
+        refresh = getattr(app.state, "refresh_duty", None)
+        if callable(refresh):
+            return await refresh()
+        reschedule = getattr(app.state, "reschedule", None)
+        if callable(reschedule):
+            reschedule()
+        duty_status = getattr(app.state, "duty_status", None)
+        if callable(duty_status):
+            return duty_status()
+        return payload.model_dump()
 
     # 停用一个 Worker：不再接新任务，在途的会放回 pending。
     @app.post("/api/workers/{name}/disable", dependencies=[Depends(require_token)])

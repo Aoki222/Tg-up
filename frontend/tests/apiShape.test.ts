@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { normalizeSettings, openProgressStream } from "../src/api";
+import { normalizeDuty, normalizeSettings, openProgressStream } from "../src/api";
 import type { UploadConfig } from "../src/types";
 import { pausedObserverRoot } from "../src/watchPath";
 
@@ -36,6 +36,30 @@ function config(over: Partial<UploadConfig> = {}): UploadConfig {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+test("normalizeDuty fills defaults and keeps a saved rotation", () => {
+  const defaults = normalizeDuty(undefined);
+  expect(defaults.enabled).toBe(false);
+  expect(defaults.active_count).toBe(3);
+  expect(defaults.shift_seconds).toBe(480);
+  expect(defaults.rest_seconds).toBe(480);
+
+  const saved = normalizeDuty({
+    enabled: true,
+    active_count: 2,
+    shift_seconds: 60,
+    rest_seconds: 90,
+    phase: "active",
+    active: ["a", "b"],
+    clock_started: true,
+    shift_remaining_seconds: 40,
+  });
+  expect(saved.enabled).toBe(true);
+  expect(saved.active_count).toBe(2);
+  expect(saved.shift_seconds).toBe(60);
+  expect(saved.active).toEqual(["a", "b"]);
+  expect(saved.clock_started).toBe(true);
 });
 
 test("normalizeSettings keeps revision and only smallest or oldest", () => {
