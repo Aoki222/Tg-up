@@ -1,5 +1,16 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { normalizeDuty, normalizeSettings, openProgressStream } from "../src/api";
+import {
+  apiClient,
+  clearSettingsCache,
+  deleteRoute,
+  fetchSettings,
+  normalizeDuty,
+  normalizeSettings,
+  openProgressStream,
+  toggleGlobalWatch,
+  toggleRootPath,
+  toggleRoutePath,
+} from "../src/api";
 import type { UploadConfig } from "../src/types";
 import { pausedObserverRoot } from "../src/watchPath";
 
@@ -127,4 +138,43 @@ test("the progress stream uses the session cookie, not a ticket", async () => {
   await openProgressStream(() => undefined);
 
   expect(urls).toEqual(["/api/progress/stream"]);
+});
+
+test("quick toggles and route delete drop the settings cache", async () => {
+  let settingsGets = 0;
+  const original = apiClient.defaults.adapter;
+  apiClient.defaults.adapter = async (cfg) => {
+    const url = String(cfg.url);
+    const method = String(cfg.method).toLowerCase();
+    let data: unknown = { ok: true };
+    if (method === "get" && url === "/api/settings") {
+      settingsGets += 1;
+      data = config();
+    } else if (url.includes("/toggle")) {
+      data = { watch_enabled: false, observer_roots: [], routes: [], path: "/a", revision: 43 };
+    }
+    return { data, status: 200, statusText: "OK", headers: {}, config: cfg };
+  };
+  try {
+    clearSettingsCache();
+    await fetchSettings();
+    await fetchSettings();
+    expect(settingsGets).toBe(1);
+
+    const actions: Array<() => Promise<unknown>> = [
+      () => toggleGlobalWatch(),
+      () => toggleRootPath("/a"),
+      () => toggleRoutePath("/a"),
+      () => deleteRoute("/a"),
+    ];
+    for (const action of actions) {
+      const before = settingsGets;
+      await action();
+      await fetchSettings();
+      expect(settingsGets).toBe(before + 1);
+    }
+  } finally {
+    apiClient.defaults.adapter = original;
+    clearSettingsCache();
+  }
 });

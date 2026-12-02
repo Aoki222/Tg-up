@@ -9,6 +9,7 @@ upload.toml 是上传策略，保存后约 2 秒生效。
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -47,8 +48,8 @@ def _rel_path(project_dir: Path, path: Path) -> str:
 
 
 def _toml_string(value: str) -> str:
-    """转义字符串并包装成可写入 upload.toml 的 TOML 字符串。"""
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """转义字符串并包装成可写入 upload.toml 的 TOML 基本字符串（含换行等控制字符）。"""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def render_upload_toml(payload: dict) -> str:
@@ -234,28 +235,6 @@ def _render_chats(payload: dict) -> str:
     if len(chunks) == 1:
         return ""
     return "".join(chunks)
-
-
-def _path_list(payload: dict) -> str:
-    """规范化监听目录列表、去重，并返回 TOML 数组内容。"""
-    raw = payload.get("observer_paths")
-    if not raw:
-        single = payload.get("observer_path")
-        raw = [single] if single else []
-    if isinstance(raw, str):
-        raw = [raw]
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        text = str(item).strip()
-        if not text:
-            continue
-        key = str(_resolve_observer_path(text))
-        if key in seen:
-            continue
-        seen.add(key)
-        cleaned.append(key)
-    return ", ".join(_toml_string(item) for item in cleaned)
 
 
 def _resolve_observer_path(value: str) -> Path:
@@ -745,6 +724,7 @@ class SettingsHub:
         else:
             payload["observer_roots"] = []
         payload["observer_paths"] = [str(r.get("path")) for r in payload["observer_roots"]]
+        self._reject_sensitive_roots(payload["observer_paths"])
         text = render_upload_toml(payload)
         temp_path = self.config_path.with_suffix(".toml.tmp")
         temp_path.write_text(text, encoding="utf-8")
@@ -773,6 +753,17 @@ class SettingsHub:
         )
         return self._snapshot()
 
+    def _reject_sensitive_roots(self, paths: list[str]) -> None:
+        forbidden = (
+            (self.project_dir / "data").resolve(),
+            (self.project_dir / "sessions").resolve(),
+        )
+        for raw in paths:
+            resolved = _resolve_observer_path(raw)
+            for item in forbidden:
+                if resolved == item or resolved.is_relative_to(item):
+                    raise ValueError("不能监听系统内部 data 或 sessions 目录")
+
     def policy_for_new_task(self, need_preview: bool) -> TaskPolicy:
         settings = self._settings
         return TaskPolicy(
@@ -783,6 +774,8 @@ class SettingsHub:
 
     def remember_policy(self, task_id: int, policy: TaskPolicy) -> None:
         self._policies[task_id] = policy
+        while len(self._policies) > 2048:
+            del self._policies[next(iter(self._policies))]
 
     def policy_for_row(self, row: dict) -> TaskPolicy:
         task_id = int(row["id"])
@@ -806,30 +799,31 @@ class SettingsHub:
 
         解析失败保持上一份，避免前端/人工写成坏 toml 把服务弄死。
         """
-        try:
-            mtime = self.config_path.stat().st_mtime
-        except OSError:
-            logger.warning("读取上传配置失败，保持旧配置: %s", self.config_path)
-            return False
-        if mtime == self._mtime:
-            return False
-        try:
-            loaded = load_upload_settings(self.config_path, self.project_dir)
-        except Exception:
-            logger.exception("upload.toml 无效，保持上一份配置")
-            return False
-        self._settings = loaded
-        self._mtime = mtime
-        try:
-            new_rev = int(self.config_path.stat().st_mtime_ns // 1_000_000)
-            self._revision = max(new_rev, self._revision + 1)
-        except OSError:
-            self._revision += 1
-        logger.info(
-            "已热更新上传配置: chat_id=%s preview=%s after_success=%s concurrency=%s",
-            loaded.chat_id,
-            loaded.preview,
-            loaded.after_success,
-            loaded.concurrency,
-        )
-        return True
+        with self._lock:
+            try:
+                mtime = self.config_path.stat().st_mtime
+            except OSError:
+                logger.warning("读取上传配置失败，保持旧配置: %s", self.config_path)
+                return False
+            if mtime == self._mtime:
+                return False
+            try:
+                loaded = load_upload_settings(self.config_path, self.project_dir)
+            except Exception:
+                logger.exception("upload.toml 无效，保持上一份配置")
+                return False
+            self._settings = loaded
+            self._mtime = mtime
+            try:
+                new_rev = int(self.config_path.stat().st_mtime_ns // 1_000_000)
+                self._revision = max(new_rev, self._revision + 1)
+            except OSError:
+                self._revision += 1
+            logger.info(
+                "已热更新上传配置: chat_id=%s preview=%s after_success=%s concurrency=%s",
+                loaded.chat_id,
+                loaded.preview,
+                loaded.after_success,
+                loaded.concurrency,
+            )
+            return True

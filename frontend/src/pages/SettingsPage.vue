@@ -203,6 +203,7 @@ defineExpose({
   openRouteSettings,
   setSection,
   submitToml: () => panelRef.value?.submit(),
+  reloadToml: (force = true) => panelRef.value?.load(force),
   saving: computed(() => panelRef.value?.saving ?? false),
   dirty: tomlDirty,
 });

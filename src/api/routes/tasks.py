@@ -481,7 +481,7 @@ def register(app: FastAPI) -> None:
         hub: ProgressHub = app.state.progress_hub
         return {"items": [item.to_dict() for item in hub.snapshot()]}
 
-    # SSE 进度流。EventSource 不能带头，用 POST /api/progress/ticket 换短时票据。
+    # SSE 进度流，依赖同源 Session Cookie 鉴权。
     @app.get("/api/progress/stream")
     async def progress_stream(request: Request) -> StreamingResponse:
         """先推当前快照，再持续推送。空闲时发 keepalive，避免代理掐连接。"""

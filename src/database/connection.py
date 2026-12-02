@@ -22,6 +22,7 @@ _pool: asyncio.Queue[aiosqlite.Connection] | None = None
 _connections: list[aiosqlite.Connection] = []
 _pool_path: Path | None = None
 _open_lock: asyncio.Lock | None = None
+_replacement_tasks: set[asyncio.Task] = set()
 
 
 def _lock() -> asyncio.Lock:
@@ -92,43 +93,70 @@ def pool_is_open() -> bool:
 
 
 async def close_pool() -> None:
+    pending = list(_replacement_tasks)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
     async with _lock():
         await _close_pool_locked()
 
 
 @asynccontextmanager
 async def get_db():
-    """从池里借一条连接，用完归还。尚未 open 时自动按默认路径打开。"""
+    """从池里借一条连接，用完归还。尚未 open 时自动按默认路径打开。
+
+    取消安全：正常路径同步 put_nowait 归还（无 await，不会被取消打断）；
+    被取消或回滚失败时，旧连接作废，由后台任务补一条新的进池。
+    """
     if _pool is None:
         await open_pool()
     pool = _pool
     if pool is None:
         raise RuntimeError("SQLite 连接池未打开")
     db = await pool.get()
-    _return_to_pool = True
+    healthy = True
+    cancelled: BaseException | None = None
     try:
         yield db
     finally:
         try:
             if db.in_transaction:
                 await db.rollback()
-        except Exception:
-            logger.warning("归还连接前回滚失败，尝试关闭连接")
-            _return_to_pool = False
-            try:
-                await db.close()
-            except Exception:
-                pass
-        if _return_to_pool:
-            await pool.put(db)
+        except asyncio.CancelledError as exc:
+            healthy = False
+            cancelled = exc
+        except BaseException:
+            logger.warning("归还连接前回滚失败，换一条新连接")
+            healthy = False
+        if healthy:
+            pool.put_nowait(db)
+        elif cancelled is not None:
+            task = asyncio.get_running_loop().create_task(_retire_and_replace(pool, db))
+            _replacement_tasks.add(task)
+            task.add_done_callback(_replacement_tasks.discard)
         else:
-            try:
-                if _pool_path is not None and _pool is not None:
-                    new_db = await _create_connection(_pool_path)
-                    if db in _connections:
-                        _connections.remove(db)
-                    _connections.append(new_db)
-                    await pool.put(new_db)
-                    logger.info("已重建并补充一条 SQLite 连接到连接池")
-            except Exception:
-                logger.exception("重建 SQLite 连接失败")
+            await _retire_and_replace(pool, db)
+        if cancelled is not None:
+            raise cancelled
+
+
+async def _retire_and_replace(
+    pool: asyncio.Queue[aiosqlite.Connection], broken: aiosqlite.Connection
+) -> None:
+    """作废一条连接，并在原池里补上一条新的，保证池容量不缩水。"""
+    try:
+        await broken.close()
+    except BaseException:
+        pass
+    async with _lock():
+        if _pool is not pool or _pool_path is None:
+            return
+        try:
+            new_db = await _create_connection(_pool_path)
+        except Exception:
+            logger.exception("重建 SQLite 连接失败")
+            return
+        if broken in _connections:
+            _connections.remove(broken)
+        _connections.append(new_db)
+        pool.put_nowait(new_db)
+        logger.info("已重建并补充一条 SQLite 连接到连接池")

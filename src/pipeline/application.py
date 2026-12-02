@@ -44,13 +44,13 @@ def _session_kind(session_dir, name: str) -> str:
         return "user"
     return "unknown"
 from ..adapters.sessions import SessionPool
-from ..adapters.telegram.chats import list_dialog_chats, resolve_chat_title
+from ..adapters.telegram.chats import resolve_chat_title
 from ..adapters.telegram.topic_admin import TopicAdmin
 from ..adapters.task_store import TaskRepository
 from ..adapters.telegram_transport import FAST_UPLOAD_WORKERS, TelegramTransport
 from ..api.app import create_api
 from ..api.workers import snapshot_workers
-from ..config import API_HOST, API_PORT, PROJECT_DIR, SESSION_DIR
+from ..config import API_HOST, API_PORT, PROJECT_DIR, SESSION_DIR, TELEGRAM_PROXY, TRUST_PROXY
 from ..database.connection import close_pool
 from ..database.init import init_db
 from ..domain.settings_hub import SettingsHub, ensure_upload_config
@@ -102,6 +102,34 @@ class UploaderApplication:
         self._session_login = None
         self._channel_cache = TelegramChannelCache()
         self._last_active_routes: set[Path] = set()
+        self._scan_tasks: set[asyncio.Task] = set()
+
+    def _schedule_scan(self, roots, extensions, label: str) -> None:
+        """后台把已有文件喂进入库队列，不阻塞启动或运行循环。"""
+        roots = list(roots)
+        if not roots or self._file_queue is None or self._stop.is_set():
+            return
+        task = asyncio.create_task(self._run_scan(roots, extensions, label), name=f"scan:{label}")
+        self._scan_tasks.add(task)
+        task.add_done_callback(self._scan_tasks.discard)
+
+    async def _run_scan(self, roots: list[Path], extensions, label: str) -> None:
+        queue = self._file_queue
+        if queue is None:
+            return
+        try:
+            paths = await asyncio.to_thread(lambda: list(iter_existing_files_many(roots, extensions)))
+            queued = 0
+            for path in paths:
+                if self._stop.is_set():
+                    break
+                await queue.put(path)
+                queued += 1
+            logger.info("%s 已入队文件数=%s", label, queued)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("%s 失败", label)
 
     async def run(self) -> None:
         """启动整条流水线，直到收到 SIGINT/SIGTERM。
@@ -137,7 +165,9 @@ class UploaderApplication:
 
         credentials = load_telegram_credentials(PROJECT_DIR)
         logger.info("Telegram 凭据来源: %s", credentials.source)
-        session_pool = SessionPool(SESSION_DIR, credentials.api_id, credentials.api_hash)
+        session_pool = SessionPool(
+            SESSION_DIR, credentials.api_id, credentials.api_hash, proxy_url=TELEGRAM_PROXY
+        )
         scheduler = UploadScheduler(repository, settings_hub)
         self._session_pool = session_pool
         self._scheduler = scheduler
@@ -162,7 +192,12 @@ class UploaderApplication:
             on_oversized=slicer.offer_auto,
         )
         self._preview_pool = preview_pool
-        watcher = FolderWatcher(file_queue.put)
+        watcher = FolderWatcher(
+            file_queue.put,
+            on_dir_moved=lambda path: self._schedule_scan(
+                [path], settings_hub.get().watch_extensions, f"移入目录扫描 {path}"
+            ),
+        )
         if not settings.watch_enabled:
             usable = []
         elif settings.observer_roots:
@@ -176,11 +211,6 @@ class UploaderApplication:
         self._last_active_routes = {
             route.path.resolve() for route in settings.routes if route.enabled and route.path.is_dir()
         } if settings.watch_enabled else set()
-
-        for existing in iter_existing_files_many(usable, settings.watch_extensions):
-            await file_queue.put(existing)
-        if file_queue.qsize():
-            logger.info("启动扫描已入队文件数=%s", file_queue.qsize())
 
         try:
             async with asyncio.TaskGroup() as task_group:
@@ -208,6 +238,7 @@ class UploaderApplication:
                     "runtime",
                 )
                 spawn(self._serve_api(), "http")
+                self._schedule_scan(usable, settings.watch_extensions, "启动扫描")
                 logger.info("已启动  控制台 http://%s:%s/", API_HOST, API_PORT)
                 await self._stop.wait()
                 await self._shutdown_gracefully()
@@ -311,11 +342,9 @@ class UploaderApplication:
             usable = [path for path in settings.observer_paths if path.is_dir()]
         added = self._watcher.apply_paths(usable)
         if added:
-            queued = 0
-            for path in iter_existing_files_many(added, settings.watch_extensions):
-                await self._file_queue.put(path)
-                queued += 1
-            logger.info("物理监听目录已更新: %s  扫入 %s 个文件", [str(p) for p in added], queued)
+            self._schedule_scan(
+                added, settings.watch_extensions, f"物理监听目录更新 {[str(p) for p in added]}"
+            )
 
         # 检查是否有单目录路由 (B 粒度) 从 disabled 变为了 enabled，进行局部增量补扫
         if settings.watch_enabled:
@@ -326,12 +355,11 @@ class UploaderApplication:
             }
             reactivated = current_active_routes - self._last_active_routes
             if reactivated:
-                route_queued = 0
-                for r_path in reactivated:
-                    for path in iter_existing_files(r_path, settings.watch_extensions):
-                        await self._file_queue.put(path)
-                        route_queued += 1
-                logger.info("路由重新启用: %s  局部扫入 %s 个文件", [str(p) for p in reactivated], route_queued)
+                self._schedule_scan(
+                    list(reactivated),
+                    settings.watch_extensions,
+                    f"路由重新启用 {[str(p) for p in reactivated]}",
+                )
             self._last_active_routes = current_active_routes
         else:
             self._last_active_routes = set()
@@ -490,24 +518,28 @@ class UploaderApplication:
             return None, None, "请先在监控页用个人账号登录"
         users = []
         unknown = []
+        has_any_user_session = False
         for name, client in list(pool.clients.items()):
             kind = _session_kind(pool.session_dir, name)
             if kind == "user":
-                users.append(client)
-            elif kind == "unknown":
-                unknown.append(client)
-        if users:
-            name = next(name for name, client in list(pool.clients.items()) if client is users[0])
-            return name, users[0], ""
-        for name, client in list(pool.clients.items()):
-            if client not in unknown:
+                has_any_user_session = True
+            if not client.is_connected() or pool.is_reconnecting(name):
                 continue
+            if kind == "user":
+                users.append((name, client))
+            elif kind == "unknown":
+                unknown.append((name, client))
+        if users:
+            return users[0][0], users[0][1], ""
+        for name, client in unknown:
             try:
                 me = await client.get_me()
             except Exception:
                 continue
             if me is not None and not getattr(me, "bot", False):
                 return name, client, ""
+        if has_any_user_session:
+            return None, None, "个人账号正在重连中，请稍后再试"
         if pool.clients:
             return None, None, "当前在线的是 Bot，请用个人账号登录后再选群"
         return None, None, "请先在监控页用个人账号登录"
@@ -632,8 +664,8 @@ class UploaderApplication:
             host=API_HOST,
             port=API_PORT,
             log_level="warning",
-            proxy_headers=True,
-            forwarded_allow_ips="*",
+            proxy_headers=TRUST_PROXY,
+            forwarded_allow_ips="*" if TRUST_PROXY else None,
         )
         server = uvicorn.Server(config)
         # 信号由 Application 处理，避免 uvicorn 再抢 Ctrl+C
@@ -642,8 +674,7 @@ class UploaderApplication:
         await server.serve()
 
     def request_restart(self) -> None:
-        """异步安排重启，让当前 HTTP 请求先返回成功响应。"""
-        """HTTP 先返回；先停发现/调度再拉起新进程，避免入口还在进文件。"""
+        """异步安排重启；先停发现/调度再拉起新进程，让当前 HTTP 请求先返回。"""
         asyncio.get_running_loop().create_task(self._restart_soon())
 
     async def _restart_soon(self) -> None:
@@ -681,7 +712,6 @@ class UploaderApplication:
 
     async def _shutdown_gracefully(self) -> None:
         """按发现、入库、调度、上传、HTTP 的顺序停止各子系统并释放资源。"""
-        """先停入口，再停分发，排空在途上传，最后关 HTTP 和 Telegram。"""
         if self._shutting_down:
             return
         self._shutting_down = True
@@ -699,6 +729,11 @@ class UploaderApplication:
         logger.info("正在立即停止，在途任务约 %s（不等待上传结束）", pending)
         if watcher is not None:
             await watcher.stop()
+        scans = list(self._scan_tasks)
+        for scan in scans:
+            scan.cancel()
+        if scans:
+            await asyncio.gather(*scans, return_exceptions=True)
         if ingestor is not None:
             await ingestor.stop()
         if self._preview_pool is not None:

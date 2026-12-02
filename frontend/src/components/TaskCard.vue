@@ -21,9 +21,10 @@ import {
 } from "../format";
 import { t } from "../i18n";
 
-const { task, retrying, selected, selectable, dispatching } = defineProps<{
+const { task, retrying, busy, selected, selectable, dispatching } = defineProps<{
   task: BoardTask;
   retrying?: boolean;
+  busy?: boolean;
   selected?: boolean;
   selectable?: boolean;
   dispatching?: boolean;
@@ -211,7 +212,7 @@ function speedLabel(item: BoardTask): string {
             v-if="showSlice(task)"
             type="button"
             class="btn-amber-solid"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('slice', task.id)"
           >
             {{ t("card.sliceUpload") }}
@@ -220,7 +221,7 @@ function speedLabel(item: BoardTask): string {
             v-if="showContinue(task)"
             type="button"
             class="btn-amber-solid"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('continue', task.id)"
           >
             {{ t("card.continue") }}
@@ -230,7 +231,7 @@ function speedLabel(item: BoardTask): string {
             type="button"
             class="btn-amber-outline"
             :class="{ 'card-secondary': showSlice(task) || showContinue(task) }"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('dispatch', task.id)"
           >
             {{ dispatching ? t("card.sendingUser") : t("card.sendUser") }}
@@ -251,7 +252,7 @@ function speedLabel(item: BoardTask): string {
             type="button"
             class="btn-red-outline"
             :class="{ 'card-secondary': showSlice(task) || showContinue(task) || showDispatch(task) }"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('remove', task.id)"
           >
             {{ t("card.clear") }}
@@ -305,7 +306,7 @@ function speedLabel(item: BoardTask): string {
           <button
             type="button"
             class="btn-red-solid"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('retry', task.id)"
           >
             {{ retrying ? t("card.retrying") : t("card.retry") }}
@@ -332,7 +333,7 @@ function speedLabel(item: BoardTask): string {
           <button
             type="button"
             class="btn-red-outline card-secondary"
-            :disabled="retrying"
+            :disabled="busy || retrying"
             @click="emit('remove', task.id)"
           >
             {{ t("card.clear") }}
@@ -371,14 +372,6 @@ function speedLabel(item: BoardTask): string {
           >
             {{ task.status === 'preparing' ? t('card.makingCover') : t('card.waiting') }}
           </span>
-          <button
-            type="button"
-            class="btn-gray-outline btn-compact-clear"
-            :disabled="retrying"
-            @click="emit('remove', task.id)"
-          >
-            {{ t("card.clear") }}
-          </button>
         </div>
       </div>
 
@@ -417,14 +410,6 @@ function speedLabel(item: BoardTask): string {
 
         <div class="compact-right shrink-0">
           <span class="badge-chip uploading font-mono">{{ t("card.assigned") }}</span>
-          <button
-            type="button"
-            class="btn-gray-outline btn-compact-clear"
-            :disabled="retrying"
-            @click="emit('remove', task.id)"
-          >
-            {{ t("card.clear") }}
-          </button>
         </div>
       </div>
     </template>

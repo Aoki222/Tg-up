@@ -4,24 +4,18 @@ import inspect
 import math
 import os
 import time
-from typing import Any, AsyncGenerator, Awaitable, BinaryIO, Callable, Optional, Union
+from typing import Any, Awaitable, BinaryIO, Callable, Optional, Union
 
 from telethon import TelegramClient, helpers
+from telethon.errors import FloodWaitError
 from telethon.network import MTProtoSender
-from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
 from telethon.tl.functions.upload import (
-    GetFileRequest,
     SaveBigFilePartRequest,
     SaveFilePartRequest,
 )
 from telethon.tl.types import (
-    Document,
-    InputDocumentFileLocation,
     InputFile,
     InputFileBig,
-    InputFileLocation,
-    InputPeerPhotoFileLocation,
-    InputPhotoFileLocation,
     TypeInputFile,
 )
 
@@ -60,13 +54,19 @@ def active_crypto_backend() -> str:
         return "pyaes"
     return "cryptg"
 
-TypeLocation = Union[
-    Document,
-    InputDocumentFileLocation,
-    InputPeerPhotoFileLocation,
-    InputPhotoFileLocation,
-    InputFileLocation,
-]
+def _extract_flood_wait(error: BaseException) -> "FloodWaitError | None":
+    """从异常（含嵌套 ExceptionGroup）里取出等待最久的 FloodWaitError。"""
+    if isinstance(error, FloodWaitError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        found = [
+            item
+            for item in (_extract_flood_wait(child) for child in error.exceptions)
+            if item is not None
+        ]
+        if found:
+            return max(found, key=lambda item: getattr(item, "seconds", 0) or 0)
+    return None
 
 
 def describe_taskgroup_error(error: BaseException) -> str:
@@ -144,7 +144,8 @@ class UploadInterrupted(Exception):
         self.total_parts = total_parts
         self.file_size = file_size
         self.done = set(done)
-        self.cause = cause
+        # 仅保留文本摘要，避免异常栈帧长期钉死多连接上传中的分块缓冲区。
+        self.cause = describe_taskgroup_error(cause)
 
 
 async def _create_parallel_sender(client: TelegramClient) -> MTProtoSender:
@@ -172,98 +173,26 @@ async def _create_parallel_sender(client: TelegramClient) -> MTProtoSender:
 async def _open_upload_senders(client: TelegramClient, count: int) -> tuple[list[MTProtoSender], list[MTProtoSender]]:
     """尽量打开 count 条额外连接；一条都建不出时退回主连接，不要 disconnect 主连接。"""
     extra: list[MTProtoSender] = []
-    for index in range(max(1, count)):
-        try:
-            extra.append(await _create_parallel_sender(client))
-        except Exception as error:
-            logger.warning("额外上传连接建立失败 (%s/%s): %s", index + 1, count, error)
-            break
+    try:
+        for index in range(max(1, count)):
+            try:
+                extra.append(await _create_parallel_sender(client))
+            except Exception as error:
+                logger.warning("额外上传连接建立失败 (%s/%s): %s", index + 1, count, error)
+                break
+    except BaseException:
+        for sender in extra:
+            try:
+                await sender.disconnect()
+            except Exception:
+                pass
+        raise
     if extra:
         return extra, extra
     main = getattr(client, "_sender", None)
     if main is None:
         raise RuntimeError("Telegram client 没有可用的上传连接")
     return [main], []
-
-
-class ParallelTransferrer:
-    def __init__(self, client: TelegramClient, dc_id: Optional[int] = None):
-        self.client = client
-        self.loop = self.client.loop
-        self.dc_id = dc_id or self.client.session.dc_id
-        self.auth_key = (
-            None
-            if dc_id and self.client.session.dc_id != dc_id
-            else self.client.session.auth_key
-        )
-        self.sender: Optional[MTProtoSender] = None
-
-    async def _cleanup(self):
-        if self.sender:
-            await self.sender.disconnect()
-            self.sender = None
-
-    @staticmethod
-    def _get_connection_count(file_size: int, max_count: int = 4) -> int:
-        """根据文件大小自动计算适合的并发连接数"""
-        if file_size > 100 * 1024 * 1024:  # > 100MB
-            return max_count
-        elif file_size > 20 * 1024 * 1024:   # > 20MB
-            return min(max_count, 3)
-        return min(max_count, 2)
-
-    async def _init_download(
-        self, connections: int, location: TypeLocation, part_size: int
-    ) -> tuple[int, AsyncGenerator[bytes, None]]:
-        # 针对跨 DC 下载进行权限认证并初始化连接池
-        if not self.auth_key:
-            dc = await self.client._get_dc(self.dc_id)
-            export_auth = await self.client(ExportAuthorizationRequest(self.dc_id))
-            self.sender = MTProtoSender(self.auth_key, loggers=self.client._log)
-            await self.sender.connect(self.client._connection(
-                dc.ip_address, dc.port, dc.id, loggers=self.client._log
-            ))
-            await self.sender.send(ImportAuthorizationRequest(
-                id=export_auth.id, bytes=export_auth.bytes
-            ))
-        else:
-            self.sender = self.client._sender
-
-        file_size = location.size if hasattr(location, "size") else 0
-        part_count = math.ceil(file_size / part_size) if file_size else 0
-
-        async def generator():
-            # 建立多连接队列并发拉取
-            queue = asyncio.Queue(maxsize=connections)
-
-            async def worker(part_idx: int):
-                sender = await self.client._borrow_exported_sender(self.dc_id)
-                try:
-                    res = await sender.send(
-                        GetFileRequest(
-                            location=location,
-                            offset=part_idx * part_size,
-                            limit=part_size,
-                        )
-                    )
-                    await queue.put((part_idx, res.bytes))
-                finally:
-                    await self.client._return_exported_sender(sender)
-
-            # 派发下载切片
-            for i in range(part_count):
-                self.loop.create_task(worker(i))
-
-            parts = {}
-            next_part = 0
-            while next_part < part_count:
-                idx, data = await queue.get()
-                parts[idx] = data
-                while next_part in parts:
-                    yield parts.pop(next_part)
-                    next_part += 1
-
-        return file_size, generator()
 
 
 class FastTelethon:
@@ -280,49 +209,64 @@ class FastTelethon:
         """
         极速多连接并发分块上传
         """
-        # 处理传入的是文件路径还是文件对象
-        if isinstance(file, str):
-            file_size = os.path.getsize(file)
-            file_name = os.path.basename(file)
-            file_handle = open(file, "rb")
-            should_close = True
-        else:
-            file.seek(0, os.SEEK_END)
-            file_size = file.tell()
-            file.seek(0)
-            file_name = getattr(file, "name", "file")
-            file_handle = file
-            should_close = False
-
-        total_parts = math.ceil(file_size / CHUNK_SIZE) if file_size else 1
-        is_big = file_size > 10 * 1024 * 1024  # > 10MB，InputFileBig 不需要 MD5
-        if is_big:
-            done_parts = {index for index in (skip_parts or set()) if 0 <= index < total_parts}
-        else:
-            done_parts = set()
-        if file_id is None or not done_parts:
-            file_id = helpers.generate_random_long()
-            done_parts = set()
-        completed: set[int] = set(done_parts)
-        hash_md5 = hashlib.md5()
-
-        desired_workers = min(total_parts, max(1, int(max_workers)))
+        file_handle = None
+        should_close = False
+        senders: list[MTProtoSender] = []
         owned_senders: list[MTProtoSender] = []
         is_from_pool = False
+        try:
+            # 处理传入的是文件路径还是文件对象
+            if isinstance(file, str):
+                file_size = os.path.getsize(file)
+                file_name = os.path.basename(file)
+                file_handle = open(file, "rb")
+                should_close = True
+            else:
+                file.seek(0, os.SEEK_END)
+                file_size = file.tell()
+                file.seek(0)
+                file_name = getattr(file, "name", "file")
+                file_handle = file
+                should_close = False
 
-        if sender_pool is not None:
-            senders = []
-            # 池子被别的文件占满时等待空位。退回主连接会和 send_file、心跳抢同一条链路。
-            for _ in range(40):
-                senders = await sender_pool.acquire(desired_workers)
-                if senders:
-                    break
-                await asyncio.sleep(0.05)
-            if not senders:
-                raise RuntimeError("上传连接都在忙")
-            is_from_pool = True
-        else:
-            senders, owned_senders = await _open_upload_senders(client, desired_workers)
+            total_parts = math.ceil(file_size / CHUNK_SIZE) if file_size else 1
+            is_big = file_size > 10 * 1024 * 1024  # > 10MB，InputFileBig 不需要 MD5
+            if is_big:
+                done_parts = {index for index in (skip_parts or set()) if 0 <= index < total_parts}
+            else:
+                done_parts = set()
+            if file_id is None or not done_parts:
+                file_id = helpers.generate_random_long()
+                done_parts = set()
+            completed: set[int] = set(done_parts)
+            hash_md5 = hashlib.md5()
+
+            desired_workers = min(total_parts, max(1, int(max_workers)))
+
+            if sender_pool is not None:
+                # 池子被别的文件占满时等待空位。退回主连接会和 send_file、心跳抢同一条链路。
+                for _ in range(40):
+                    senders = await sender_pool.acquire(desired_workers)
+                    if senders:
+                        break
+                    await asyncio.sleep(0.05)
+                if not senders:
+                    raise RuntimeError("上传连接都在忙")
+                is_from_pool = True
+            else:
+                senders, owned_senders = await _open_upload_senders(client, desired_workers)
+        except BaseException:
+            if should_close and file_handle is not None:
+                file_handle.close()
+            if is_from_pool and sender_pool is not None and senders:
+                await sender_pool.release(senders)
+            else:
+                for sender in owned_senders:
+                    try:
+                        await sender.disconnect()
+                    except Exception:
+                        logger.debug("关闭额外上传连接失败", exc_info=True)
+            raise
 
         worker_count = len(senders)
         logger.info(
@@ -468,6 +412,9 @@ class FastTelethon:
                         group.create_task(upload_worker(sender))
                     group.create_task(produce())
             except BaseExceptionGroup as error:
+                flood = _extract_flood_wait(error)
+                if flood is not None:
+                    raise flood from error
                 if _is_connection_failure(error):
                     raise UploadInterrupted(
                         file_id,
@@ -500,49 +447,7 @@ class FastTelethon:
                 md5_checksum=hash_md5.hexdigest(),
             )
 
-    @staticmethod
-    async def download_file(
-        client: TelegramClient,
-        location: TypeLocation,
-        out: Union[str, BinaryIO],
-        progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
-        max_workers: int = 4,
-    ) -> Union[str, BinaryIO]:
-        """
-        极速多连接并发分块下载
-        """
-        transferrer = ParallelTransferrer(client)
-        size, generator = await transferrer._init_download(
-            max_workers, location, CHUNK_SIZE
-        )
-
-        if isinstance(out, str):
-            out_file = open(out, "wb")
-            should_close = True
-        else:
-            out_file = out
-            should_close = False
-
-        downloaded_bytes = 0
-        try:
-            async for part in generator:
-                out_file.write(part)
-                downloaded_bytes += len(part)
-                if progress_callback:
-                    if inspect.iscoroutinefunction(progress_callback):
-                        await progress_callback(downloaded_bytes, size)
-                    else:
-                        progress_callback(downloaded_bytes, size)
-        finally:
-            if should_close:
-                out_file.close()
-            await transferrer._cleanup()
-
-        return out
-
-
 # 便捷别名导出，方便直接 import
 upload_file = FastTelethon.upload_file
-download_file = FastTelethon.download_file
 create_parallel_sender = _create_parallel_sender
 describe_error = describe_taskgroup_error

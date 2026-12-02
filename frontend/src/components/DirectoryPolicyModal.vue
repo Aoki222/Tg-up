@@ -131,18 +131,28 @@ async function loadPolicyData(): Promise<void> {
   }
 }
 
+let topicReqSeq = 0;
+
 async function loadTopicsForActiveChat(): Promise<void> {
+  const seq = ++topicReqSeq;
   const cId = activeChatId.value;
   topics.value = [];
-  if (cId == null) return;
+  if (cId == null) {
+    topicsLoading.value = false;
+    return;
+  }
   topicsLoading.value = true;
   try {
     const data = await fetchChatTopics(cId, false);
+    if (seq !== topicReqSeq) return;
     topics.value = data.forum ? data.topics : [];
   } catch {
+    if (seq !== topicReqSeq) return;
     topics.value = [];
   } finally {
-    topicsLoading.value = false;
+    if (seq === topicReqSeq) {
+      topicsLoading.value = false;
+    }
   }
 }
 
@@ -157,6 +167,7 @@ watch(
 );
 
 function onDestChange(): void {
+  topicId.value = null;
   void loadTopicsForActiveChat();
 }
 
@@ -279,6 +290,10 @@ const previewHtml = computed(() => {
 
 async function onSave(): Promise<void> {
   if (saving.value) return;
+  if (!parsedGridInfo.value.valid) {
+    ElMessage.error(parsedGridInfo.value.text);
+    return;
+  }
   saving.value = true;
   try {
     const config = await fetchSettings();
@@ -650,10 +665,10 @@ function onClose(): void {
               <button
                 type="button"
                 class="chip-btn tag-btn font-medium"
-                :class="{ active: hasChip('#自动化归档') }"
-                @click="toggleChip('#自动化归档')"
+                :class="{ active: hasChip(t('policy.tagSample')) }"
+                @click="toggleChip(t('policy.tagSample'))"
               >
-                <span v-if="hasChip('#自动化归档')" class="chip-check">✓</span>
+                <span v-if="hasChip(t('policy.tagSample'))" class="chip-check">✓</span>
                 <span>{{ t("policy.chipTag") }}</span>
               </button>
             </div>

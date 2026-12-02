@@ -42,6 +42,34 @@ def path_is_inside_roots(path: Path, roots: tuple[Path, ...] | list[Path]) -> bo
     return False
 
 
+def _hidden_roots(settings: UploadSettings) -> tuple[Path, ...]:
+    """隐藏目录检查的基准：监听根加各路由目录。设置对象缺字段时按空处理。"""
+    try:
+        roots = watch_roots(settings)
+    except AttributeError:
+        roots = ()
+    routes = getattr(settings, "routes", None) or ()
+    return (*roots, *(route.path for route in routes))
+
+
+def _is_internal_output_dir(file_path: Path, settings: UploadSettings) -> bool:
+    """归档或封面目录落在监听根下时，拦截它们里面的文件，避免归档后又被当成新文件重传。"""
+    try:
+        resolved = file_path.resolve()
+        roots = {root.resolve() for root in watch_roots(settings)}
+        for candidate in (getattr(settings, "archive_dir", None), getattr(settings, "page_dir", None)):
+            if not candidate:
+                continue
+            target = Path(candidate).resolve()
+            if target in roots:
+                continue
+            if resolved == target or resolved.is_relative_to(target):
+                return True
+    except (OSError, ValueError, AttributeError):
+        return False
+    return False
+
+
 @dataclass(frozen=True)
 class IngestDecision:
     need_single: bool
@@ -149,7 +177,18 @@ class IngestPolicy:
 
     def decide(self, file_path: Path, settings: UploadSettings) -> IngestDecision:
         """用调用当下的 settings。同一文件稍后热更新了预览模式，已入库的不受影响。"""
-        transient_res = check_transient_file(file_path)
+        if _is_internal_output_dir(file_path, settings):
+            return IngestDecision(
+                need_single=False,
+                need_content=False,
+                chat_id=0,
+                topic_enabled=False,
+                allowed=False,
+                matched=False,
+                is_transient=True,
+                transient_reason="系统归档或封面目录",
+            )
+        transient_res = check_transient_file(file_path, relative_to=_hidden_roots(settings))
         if transient_res.is_transient:
             return IngestDecision(
                 need_single=False,

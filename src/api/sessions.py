@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from ..adapters.session_login import LoginResult
 
 
 class SessionStartBody(BaseModel):
-    mode: str = Field(description="bot 或 user")
+    mode: Literal["bot", "user", "qr"] = Field(description="bot、user 或 qr")
     bot_token: str = ""
     phone: str = ""
     bind_group: bool = False

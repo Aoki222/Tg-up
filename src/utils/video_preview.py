@@ -199,9 +199,11 @@ def resolve_page_output(
     suffix: str,
     output_path: Path | None = None,
     page_dir: Path | None = None,
+    task_id: int | None = None,
 ) -> Path:
     if output_path is None:
-        output_path = (page_dir or PAGE_DIR) / f"{Path(video_path).stem}{suffix}"
+        prefix = f"{int(task_id)}_" if task_id is not None else ""
+        output_path = (page_dir or PAGE_DIR) / f"{prefix}{Path(video_path).stem}{suffix}"
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     return output_path
@@ -237,8 +239,12 @@ class NoVideoStreamError(RuntimeError):
     """媒体文件中无视频流，无法提取画面截图。"""
 
 
-async def run_ffmpeg_command(arguments: list[str], ffmpeg_path: str = "ffmpeg") -> None:
-    """异步跑一条 ffmpeg；CancelledError 时 kill 子进程。
+async def run_ffmpeg_command(
+    arguments: list[str],
+    ffmpeg_path: str = "ffmpeg",
+    timeout: float = 180.0,
+) -> None:
+    """异步跑一条 ffmpeg；超时或被取消时 kill 子进程。
 
     抽一帧用不到多核。不限制的话 VP9/AV1 会把 2 核占满，上传的事件循环和
     cryptg 都抢不到 CPU。线程锁死为 1，进程优先级放低，上传忙时封面让路。
@@ -256,8 +262,11 @@ async def run_ffmpeg_command(arguments: list[str], ffmpeg_path: str = "ffmpeg") 
         **_subprocess_kwargs(),
     )
     try:
-        _stdout, stderr = await process.communicate()
-    except asyncio.CancelledError:
+        _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except TimeoutError as err:
+        await _kill_process(process)
+        raise RuntimeError(f"ffmpeg 执行超时 ({int(timeout)}s)") from err
+    except BaseException:
         await _kill_process(process)
         raise
     if process.returncode != 0:
@@ -272,13 +281,28 @@ async def run_ffmpeg_command(arguments: list[str], ffmpeg_path: str = "ffmpeg") 
 class FirstFramePreview:
     """职责：截视频第 1 秒画面存为单图，返回落盘路径（page_path 待写库）。"""
 
-    def __init__(self, ffmpeg_path: str = "ffmpeg", page_dir: Path | None = None):
+    def __init__(
+        self,
+        ffmpeg_path: str = "ffmpeg",
+        page_dir: Path | None = None,
+        task_id: int | None = None,
+    ):
         self.ffmpeg_path = ffmpeg_path
         self.page_dir = page_dir
+        self.task_id = task_id
 
-    async def extract_first_frame_async(self, video_path: Path, output_path: Path | None = None) -> Path:
+    async def extract_first_frame_async(
+        self,
+        video_path: Path,
+        output_path: Path | None = None,
+        *,
+        task_id: int | None = None,
+    ) -> Path:
         video_path = Path(video_path)
-        output_path = resolve_page_output(video_path, "_single.jpg", output_path, self.page_dir)
+        resolved_id = self.task_id if task_id is None else task_id
+        output_path = resolve_page_output(
+            video_path, "_single.jpg", output_path, self.page_dir, task_id=resolved_id
+        )
         if not video_path.is_file():
             raise FileNotFoundError(f"视频不存在：{video_path}")
         await run_ffmpeg_command(
@@ -308,6 +332,7 @@ class GridPreview:
         ffprobe_path: str = "ffprobe",
         jpeg_quality: int = 80,
         page_dir: Path | None = None,
+        task_id: int | None = None,
     ):
         self.grid_layout = grid_layout or "3x5"
         self.show_timestamp = show_timestamp
@@ -317,6 +342,7 @@ class GridPreview:
         self.ffprobe_path = ffprobe_path
         self.jpeg_quality = jpeg_quality
         self.page_dir = page_dir
+        self.task_id = task_id
 
         # 解析行列数并规格化
         cols, rows = self._parse_layout(self.grid_layout)
@@ -351,8 +377,12 @@ class GridPreview:
             **_subprocess_kwargs(),
         )
         try:
-            stdout, _stderr = await process.communicate()
-        except asyncio.CancelledError:
+            stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout=60.0)
+        except TimeoutError:
+            await _kill_process(process)
+            logger.warning("ffprobe 读时长超时，走间隔抽帧：%s", video_path)
+            return None
+        except BaseException:
             await _kill_process(process)
             raise
         try:
@@ -377,8 +407,11 @@ class GridPreview:
             **_subprocess_kwargs(),
         )
         try:
-            stdout, _stderr = await process.communicate()
-        except asyncio.CancelledError:
+            stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout=60.0)
+        except TimeoutError as err:
+            await _kill_process(process)
+            raise RuntimeError(f"ffprobe 探测超时: {video_path}") from err
+        except BaseException:
             await _kill_process(process)
             raise
         try:
@@ -641,9 +674,11 @@ class GridPreview:
             parts.append(size_text)
         return [video_path.name, "  ".join(parts)]
 
-    async def _write_thumb_from_frame(self, video_path: Path, frame_path: Path) -> None:
+    async def _write_thumb_from_frame(
+        self, video_path: Path, frame_path: Path, *, task_id: int | None = None
+    ) -> None:
         """用已经抽到的一格做 Telegram 缩略图，避免封面做完再 seek 一次。"""
-        thumb_path = resolve_thumb_path(video_path, self.page_dir)
+        thumb_path = resolve_thumb_path(video_path, self.page_dir, task_id=task_id)
         if thumb_path.is_file():
             return
         try:
@@ -655,7 +690,9 @@ class GridPreview:
         except Exception:
             logger.debug("用网格帧生成缩略图失败", exc_info=True)
 
-    async def _build_fast(self, video_path: Path, output_path: Path) -> Path:
+    async def _build_fast(
+        self, video_path: Path, output_path: Path, *, task_id: int | None = None
+    ) -> Path:
         probe = await self.probe_video(video_path)
         timestamps = self._timestamps_for(probe)
         cell_w, cell_h = cell_pixel_size(
@@ -683,18 +720,27 @@ class GridPreview:
                 (cell_w, cell_h),
             )
             if frames:
-                await self._write_thumb_from_frame(video_path, frames[0][0])
+                await self._write_thumb_from_frame(video_path, frames[0][0], task_id=task_id)
         logger.info("网格封面完成：%s (%s) -> %s", video_path.name, self.grid_layout, output_path)
         return output_path
 
-    async def build_content_page_async(self, video_path: Path, output_path: Path | None = None) -> Path:
+    async def build_content_page_async(
+        self,
+        video_path: Path,
+        output_path: Path | None = None,
+        *,
+        task_id: int | None = None,
+    ) -> Path:
         video_path = Path(video_path)
         if not video_path.is_file():
             raise FileNotFoundError(f"视频不存在：{video_path}")
-        output_path = resolve_page_output(video_path, "_content.jpg", output_path, self.page_dir)
+        resolved_id = self.task_id if task_id is None else task_id
+        output_path = resolve_page_output(
+            video_path, "_content.jpg", output_path, self.page_dir, task_id=resolved_id
+        )
 
         try:
-            return await self._build_fast(video_path, output_path)
+            return await self._build_fast(video_path, output_path, task_id=resolved_id)
         except NoVideoStreamError:
             raise
         except Exception as err:
@@ -706,8 +752,12 @@ class GridPreview:
 
 
 
-def resolve_thumb_path(video_path: Path | str, page_dir: Path | None = None) -> Path:
-    return resolve_page_output(Path(video_path), "_thumb.jpg", None, page_dir)
+def resolve_thumb_path(
+    video_path: Path | str,
+    page_dir: Path | None = None,
+    task_id: int | None = None,
+) -> Path:
+    return resolve_page_output(Path(video_path), "_thumb.jpg", None, page_dir, task_id=task_id)
 
 
 class VideoThumbnail:
@@ -716,9 +766,15 @@ class VideoThumbnail:
     MAX_DIMENSION = 320
     JPEG_QUALITY = 80
 
-    def __init__(self, ffmpeg_path: str = "ffmpeg", page_dir: Path | None = None):
+    def __init__(
+        self,
+        ffmpeg_path: str = "ffmpeg",
+        page_dir: Path | None = None,
+        task_id: int | None = None,
+    ):
         self.ffmpeg_path = ffmpeg_path
         self.page_dir = page_dir
+        self.task_id = task_id
 
     def create_from_image(self, source_image_path: Path, output_path: Path) -> Path:
         """从已有的图片（如 _single.jpg）快速缩放生成，耗时极短（<5ms）。"""
@@ -731,10 +787,19 @@ class VideoThumbnail:
         logger.info("已生成视频缩略图（从现有图片缩放）: %s -> %s", source_image_path, output_path)
         return output_path
 
-    async def extract_from_video(self, video_path: Path, output_path: Path | None = None) -> Path:
+    async def extract_from_video(
+        self,
+        video_path: Path,
+        output_path: Path | None = None,
+        *,
+        task_id: int | None = None,
+    ) -> Path:
         """直接从视频第 1 秒抽取 1 帧并限制最大分辨率为 320。"""
         video_path = Path(video_path)
-        output_path = resolve_page_output(video_path, "_thumb.jpg", output_path, self.page_dir)
+        resolved_id = self.task_id if task_id is None else task_id
+        output_path = resolve_page_output(
+            video_path, "_thumb.jpg", output_path, self.page_dir, task_id=resolved_id
+        )
         if not video_path.is_file():
             raise FileNotFoundError(f"视频不存在：{video_path}")
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -763,10 +828,19 @@ class VideoThumbnail:
         logger.info("单帧缩略图提取完成：%s -> %s", video_path, output_path)
         return output_path
 
-    async def ensure_thumbnail_async(self, video_path: Path, existing_page_path: Path | None = None) -> Path | None:
+    async def ensure_thumbnail_async(
+        self,
+        video_path: Path,
+        existing_page_path: Path | None = None,
+        *,
+        task_id: int | None = None,
+    ) -> Path | None:
         """确保生成 _thumb.jpg：若已有 _single.jpg 则无损缩放，否则直接提取。"""
         video_path = Path(video_path)
-        output_path = resolve_page_output(video_path, "_thumb.jpg", None, self.page_dir)
+        resolved_id = self.task_id if task_id is None else task_id
+        output_path = resolve_page_output(
+            video_path, "_thumb.jpg", None, self.page_dir, task_id=resolved_id
+        )
         if output_path.is_file():
             return output_path
 
@@ -778,7 +852,7 @@ class VideoThumbnail:
                     logger.warning("从单帧图生成缩略图失败，尝试直接从视频提取: %s", err)
 
         try:
-            return await self.extract_from_video(video_path, output_path)
+            return await self.extract_from_video(video_path, output_path, task_id=resolved_id)
         except Exception as err:
             logger.warning("从视频提取缩略图失败: %s", err)
             return None

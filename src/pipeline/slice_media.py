@@ -67,8 +67,12 @@ async def probe_media(source: Path) -> ProbeInfo:
         **_subprocess_kwargs(),
     )
     try:
-        stdout, _stderr = await process.communicate()
-    except asyncio.CancelledError:
+        stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout=60.0)
+    except TimeoutError:
+        await _kill_process(process)
+        logger.warning("ffprobe 探测超时: %s", source)
+        return ProbeInfo(None, None, None)
+    except BaseException:
         await _kill_process(process)
         raise
     if process.returncode != 0:
@@ -112,7 +116,8 @@ async def _merge_tail(files: list[Path], parts: int, directory: Path, extension:
     merged = directory / f"merged{extension}"
     _concat_list(tail, list_path)
     await run_ffmpeg_command(
-        ["-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy", str(merged)]
+        ["-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy", str(merged)],
+        timeout=1800.0,
     )
     for path in tail:
         path.unlink(missing_ok=True)
@@ -124,7 +129,8 @@ async def _faststart(path: Path) -> None:
     temp = path.with_name(path.name + ".fast")
     try:
         await run_ffmpeg_command(
-            ["-i", str(path), "-c", "copy", "-movflags", "+faststart", str(temp)]
+            ["-i", str(path), "-c", "copy", "-movflags", "+faststart", str(temp)],
+            timeout=1800.0,
         )
     except Exception:
         temp.unlink(missing_ok=True)
@@ -145,7 +151,7 @@ async def cut_into_parts(source: Path, directory: Path, parts: int) -> list[tupl
         raise SliceCutError(MSG_NO_VIDEO)
     extension = container_extension(info.video_codec, info.audio_codec)
     directory.mkdir(parents=True, exist_ok=True)
-    pattern = directory / f"seg-%02d{extension}"
+    pattern = directory / f"seg-%05d{extension}"
     segment_time = info.duration / parts
     arguments = ["-i", str(source), "-map", "0:v:0"]
     if info.audio_codec:
@@ -165,7 +171,7 @@ async def cut_into_parts(source: Path, directory: Path, parts: int) -> list[tupl
             str(pattern),
         ]
     )
-    await run_ffmpeg_command(arguments)
+    await run_ffmpeg_command(arguments, timeout=1800.0)
     files = sorted(directory.glob(f"seg-*{extension}"))
     if not files:
         raise SliceCutError(MSG_EMPTY)

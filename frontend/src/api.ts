@@ -3,10 +3,9 @@
  * @description 前端 HTTP API 通信与拦截器中枢
  *
  * 核心架构特性：
- * 1. 基于 Axios 统一封装网络客户端实例 `apiClient`，预置 15 秒请求超时；
- * 2. 请求拦截器：自动读取 localStorage 中的 API Token 并注入 `Authorization: Bearer <token>`；
- * 3. 响应拦截器：全局捕获 401 Unauthorized 状态码并弹出精准提示；自动解包 FastAPI 的 `detail` 错误文本；
- * 4. SSE：`EventSource` 不能带头。有 Token 时先换短时票据，再打开 `/api/progress/stream?ticket=`。
+ * 1. 基于 Axios 统一封装网络客户端实例 `apiClient`，开启 `withCredentials` 携带同源 HttpOnly Session Cookie；
+ * 2. 响应拦截器：捕获 401 清理认证缓存并切换回登录态，解包 FastAPI 的字符串/数组 `detail` 错误提示；
+ * 3. SSE：同源 `EventSource("/api/progress/stream")` 自动附带 Cookie 完成鉴权并接收实时进度。
  */
 
 import axios, { type AxiosError } from "axios";
@@ -68,6 +67,7 @@ export async function loginAdmin(payload: { username: string; password: string }
 
 export async function logoutAdmin(): Promise<void> {
   clearAuthStatusCache();
+  clearSettingsCache();
   await apiClient.post("/api/auth/logout");
 }
 
@@ -100,29 +100,50 @@ export const apiClient = axios.create({
   },
 });
 
+const PUBLIC_AUTH_PATHS = ["/api/auth/status", "/api/system/version", "/api/health"];
+
 /**
  * 【响应拦截器】
  * 集中接管服务端异常响应：
- * 1. 遇到 401 时标记 authRequired，页面改回登录卡；
- * 2. 自动抽取后端 FastAPI 异常模型中的 `detail` 字段，解包为标准 Error 对象便于上层 catch。
+ * 1. 遇到 401 时清掉状态缓存并标记 authRequired，页面改回登录卡；
+ * 2. 公开探活/状态接口的 200 不清 authRequired，避免误启动后台轮询；
+ * 3. 自动抽取后端 FastAPI 异常模型中的 `detail` 字段（含 422 校验数组）。
  */
 apiClient.interceptors.response.use(
   (response) => {
-    if (authRequired.value) {
+    const url = String(response.config?.url || "");
+    const isPublic = PUBLIC_AUTH_PATHS.some((path) => url === path || url.startsWith(`${path}?`));
+    if (!isPublic && authRequired.value) {
       authRequired.value = false;
     }
     return response;
   },
-  (error: AxiosError<{ detail?: string }>) => {
+  (error: AxiosError<{ detail?: unknown }>) => {
     // 捕获鉴权异常 (401)
     if (error.response?.status === 401) {
+      clearAuthStatusCache();
       authRequired.value = true;
     }
 
-    // 统一提取服务端明确给出的 detail 错误提示
+    // 统一提取服务端明确给出的 detail 错误提示（含 FastAPI 422 数组）
     let message = error.message || t("api.network");
-    if (error.response?.data?.detail) {
-      message = error.response.data.detail;
+    const detail = error.response?.data?.detail;
+    if (typeof detail === "string" && detail) {
+      message = detail;
+    } else if (Array.isArray(detail)) {
+      const joined = detail
+        .map((item) =>
+          typeof item === "string"
+            ? item
+            : item && typeof item === "object" && "msg" in item
+              ? String((item as { msg?: unknown }).msg ?? "")
+              : JSON.stringify(item),
+        )
+        .filter(Boolean)
+        .join("; ");
+      if (joined) {
+        message = joined;
+      }
     }
 
     error.message = message;
@@ -378,28 +399,31 @@ export async function saveSettings(payload: UploadConfig): Promise<UploadConfig>
 /**
  * 【L1 快捷接口】一键切换全局自动监控总开关
  */
-export async function toggleGlobalWatch(): Promise<{ watch_enabled: boolean; observer_roots?: ObserverRootItem[] }> {
-  const res = await apiClient.post<{ watch_enabled: boolean; observer_roots?: ObserverRootItem[] }>("/api/settings/watch/toggle");
+export async function toggleGlobalWatch(): Promise<{ watch_enabled: boolean; observer_roots?: ObserverRootItem[]; revision?: number }> {
+  const res = await apiClient.post<{ watch_enabled: boolean; observer_roots?: ObserverRootItem[]; revision?: number }>("/api/settings/watch/toggle");
+  clearSettingsCache();
   return res.data;
 }
 
 /**
  * 【L2 快捷接口】单个物理根路径独立启停开关
  */
-export async function toggleRootPath(path: string): Promise<{ path: string; observer_roots: ObserverRootItem[]; watch_enabled?: boolean }> {
-  const res = await apiClient.post<{ path: string; observer_roots: ObserverRootItem[]; watch_enabled?: boolean }>("/api/settings/roots/toggle", {
+export async function toggleRootPath(path: string): Promise<{ path: string; observer_roots: ObserverRootItem[]; watch_enabled?: boolean; revision?: number }> {
+  const res = await apiClient.post<{ path: string; observer_roots: ObserverRootItem[]; watch_enabled?: boolean; revision?: number }>("/api/settings/roots/toggle", {
     path,
   });
+  clearSettingsCache();
   return res.data;
 }
 
 /**
  * 【L3 快捷接口】单个子目录路由独立启停开关
  */
-export async function toggleRoutePath(path: string): Promise<{ path: string; routes: FolderRouteItem[] }> {
-  const res = await apiClient.post<{ path: string; routes: FolderRouteItem[] }>("/api/settings/routes/toggle", {
+export async function toggleRoutePath(path: string): Promise<{ path: string; routes: FolderRouteItem[]; revision?: number }> {
+  const res = await apiClient.post<{ path: string; routes: FolderRouteItem[]; revision?: number }>("/api/settings/routes/toggle", {
     path,
   });
+  clearSettingsCache();
   return res.data;
 }
 
@@ -514,6 +538,7 @@ export async function submitSessionPassword(
  */
 export async function deleteRoute(path: string): Promise<void> {
   await apiClient.patch("/api/settings/routes", { path, action: "delete" });
+  clearSettingsCache();
 }
 
 export async function fetchStatusPage(
@@ -672,8 +697,12 @@ export async function openProgressStream(
 
   source.addEventListener("progress", (event: Event) => {
     const message = event as MessageEvent<string>;
-    const progress = JSON.parse(message.data) as UploadProgress;
-    onEvent(progress);
+    try {
+      const progress = JSON.parse(message.data) as UploadProgress;
+      onEvent(progress);
+    } catch {
+      // 忽略异常格式的进度帧，避免未捕获异常打断事件监听
+    }
   });
 
   source.onerror = () => {

@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from telethon.errors import RPCError
 from telethon.tl.functions.messages import CreateForumTopicRequest
 
 from ..adapters.db.topics import list_topics, replace_topics, upsert_topic
@@ -73,8 +74,8 @@ class TopicCreator:
             if lock is not None and not lock.locked():
                 del self._folder_locks[key]
 
-    async def get_or_create_topic(self, fold_path: str, folder_name: str, chat_id: int) -> int:
-        """按群组和目录路径复用话题，目录变化时创建新话题。"""
+    async def get_or_create_topic(self, fold_path: str, folder_name: str, chat_id: int) -> int | None:
+        """按群组和目录路径复用话题，目录变化时创建新话题。非论坛群或无权限时降级返回 None。"""
         topic_path = str(Path(fold_path).resolve())
         existing_topic_id = await self.task_repository.get_chat_topic(chat_id, topic_path)
         if existing_topic_id is not None:
@@ -95,6 +96,15 @@ class TopicCreator:
                 if telegram_client is None:
                     raise TopicSessionUnavailable("没有可用的 Telegram session，无法创建话题")
 
+                if hasattr(telegram_client, "get_entity"):
+                    try:
+                        entity = await telegram_client.get_entity(chat_id)
+                        if getattr(entity, "forum", None) is False:
+                            logger.info("目标不是论坛群，跳过建话题，直接发送到群聊 chat_id=%s", chat_id)
+                            return None
+                    except Exception:
+                        logger.debug("检查论坛属性失败，继续尝试匹配/建话题 chat_id=%s", chat_id, exc_info=True)
+
                 matched = await self._match_existing(telegram_client, chat_id, folder_name)
                 if matched is not None:
                     await self.task_repository.save_chat_topic(chat_id, matched, topic_path)
@@ -107,13 +117,23 @@ class TopicCreator:
                     )
                     return matched
 
-                result = await telegram_client(
-                    CreateForumTopicRequest(
-                        peer=chat_id,
-                        title=folder_name,
-                        icon_color=random.choice(_TOPIC_COLORS),
+                try:
+                    result = await telegram_client(
+                        CreateForumTopicRequest(
+                            peer=chat_id,
+                            title=folder_name,
+                            icon_color=random.choice(_TOPIC_COLORS),
+                        )
                     )
-                )
+                except RPCError as err:
+                    if _is_non_forum_or_permission_error(err):
+                        logger.warning(
+                            "目标群不支持话题或当前账号无建话题权限，降级为无话题发送 chat_id=%s: %s",
+                            chat_id,
+                            err,
+                        )
+                        return None
+                    raise
                 topic_id = _extract_topic_id(result)
                 await self.task_repository.save_chat_topic(chat_id, topic_id, topic_path)
                 # 正式进程里连接池已打开，顺手写入话题名单。单测没有库，不能在这里打开池。
@@ -215,6 +235,14 @@ def _log_duplicate_titles(wanted: str, chat_id: int, topics: list[dict], chosen:
         chosen,
         sorted(matches),
     )
+
+
+def _is_non_forum_or_permission_error(error: RPCError) -> bool:
+    name = type(error).__name__
+    if name in {"ChannelForumMissingError", "ChatAdminRequiredError", "ChatWriteForbiddenError"}:
+        return True
+    upper = str(error).upper()
+    return "FORUM" in upper or "ADMIN_REQUIRED" in upper
 
 
 def _extract_topic_id(result) -> int:

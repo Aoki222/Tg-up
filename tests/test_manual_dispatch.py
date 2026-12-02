@@ -184,6 +184,32 @@ async def test_manual_dispatch_custom_options(tmp_path: Path) -> None:
     assert policy.need_preview is False
 
 
+async def test_manual_dispatch_after_success_overrides_global_delete(tmp_path: Path) -> None:
+    ingestor, repo, _, hub = _create_env(tmp_path, after_success=AfterSuccess.DELETE)
+    keep_file = tmp_path / "keep.mp4"
+    keep_file.write_bytes(b"v" * 8192)
+    archive_file = tmp_path / "archive.mp4"
+    archive_file.write_bytes(b"v" * 8192)
+
+    kept = await ingestor.manual_dispatch(keep_file, chat_id=-100, after_success="keep")
+    archived = await ingestor.manual_dispatch(archive_file, chat_id=-100, after_success="move_to_archive")
+    assert kept["ok"] is True and archived["ok"] is True
+    assert hub.policies[kept["task_id"]].after_success == AfterSuccess.KEEP
+    assert hub.policies[archived["task_id"]].after_success == AfterSuccess.MOVE_TO_ARCHIVE
+    assert [task["after_success"] for task in repo.tasks] == ["keep", "move_to_archive"]
+
+
+async def test_manual_dispatch_rejects_invalid_after_success(tmp_path: Path) -> None:
+    ingestor, repo, _, _ = _create_env(tmp_path, after_success=AfterSuccess.DELETE)
+    file = tmp_path / "movie.mp4"
+    file.write_bytes(b"v" * 8192)
+
+    res = await ingestor.manual_dispatch(file, chat_id=-100, after_success="archive")
+    assert res["ok"] is False
+    assert "archive" in res["reason"]
+    assert len(repo.tasks) == 0
+
+
 async def test_manual_dispatch_oversized(tmp_path: Path) -> None:
     offered = []
 

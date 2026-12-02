@@ -125,7 +125,7 @@ async def test_parts_enter_the_board_and_source_waits(tmp_path: Path, monkeypatc
         assert first["status"] == "pending"
         assert second["status"] == "pending"
         assert first["caption"] == "原说明\n（1/2）"
-        assert first["after_success"] == "keep"
+        assert first["after_success"] == "delete"
         assert Path(first["file_path"]).is_file()
         assert Path(first["file_path"]).parent == service.slice_dir(parent_id)
         await repo.mark_task_succeeded(int(first["id"]), 11)
@@ -142,6 +142,7 @@ async def test_parts_enter_the_board_and_source_waits(tmp_path: Path, monkeypatc
         assert parent["remote_id"] == "22"
         assert after.paths == [str(source)]
         assert source.is_file()
+        assert not service.slice_dir(parent_id).exists()
         counts = await repo.count_board_statuses()
         assert counts["success"] == 2
     finally:

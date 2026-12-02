@@ -708,4 +708,14 @@
     min-height: 44px;
     padding: 8px 14px;
   }
+
+  .tree-refresh-icon-btn {
+    opacity: 0.85;
+  }
+}
+
+@media (hover: none) {
+  .tree-refresh-icon-btn {
+    opacity: 0.85;
+  }
 }

@@ -22,5 +22,27 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("element-plus") || id.includes("@element-plus")) {
+            return "element-plus";
+          }
+          if (
+            id.includes("/vue/") ||
+            id.includes("\\vue\\") ||
+            id.includes("vue-router") ||
+            id.includes("@vue/") ||
+            id.includes("@tanstack/vue-query")
+          ) {
+            return "vue-vendor";
+          }
+          if (id.includes("axios") || id.includes("qrcode")) {
+            return "net-utils";
+          }
+        },
+      },
+    },
   },
 });

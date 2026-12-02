@@ -220,6 +220,7 @@ export interface FsRouteInfo {
   enabled?: boolean;
   preview?: string | null;
   grid_layout?: string | null;
+  auto_blocked?: boolean;
 }
 
 export interface FsNode {

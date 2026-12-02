@@ -41,6 +41,8 @@ from ..logger import get_logger
 logger = get_logger(__name__)
 
 _PENDING_TTL_SECONDS = 300.0
+_FINISHED_TTL_SECONDS = 600.0
+_MAX_FINISHED_CACHE = 64
 _UNCONFIGURED = "请先在系统设置中配置 Telegram API_ID 与 API_HASH"
 
 
@@ -65,6 +67,8 @@ def parse_proxy(proxy_url: str | None):
     if not port:
         return None
     if scheme in ("http", "https"):
+        if parsed.username or parsed.password:
+            return ("http", host, port, True, parsed.username or "", parsed.password or "")
         return ("http", host, port)
     return None
 
@@ -113,7 +117,7 @@ class SessionLoginService:
         self.proxy = parse_proxy(proxy_url)
         self._cleanup_orphan_qr_sessions()
         self._pending: dict[str, PendingLogin] = {}
-        self._finished: dict[str, LoginResult] = {}
+        self._finished: dict[str, tuple[float, LoginResult]] = {}
         self._lock = asyncio.Lock()
 
     @property
@@ -137,11 +141,20 @@ class SessionLoginService:
             await self._discard(item)
 
     def _cleanup_orphan_qr_sessions(self) -> None:
-        """服务重启时删除上次未正常取消的二维码临时 session。"""
+        """服务重启时删除上次未正常取消或中断的临时 session（二维码/手机号/Bot）。"""
         if not self.session_dir.is_dir():
             return
-        for path in self.session_dir.glob("_tmp_qr_*.session"):
+        for path in self.session_dir.glob("_tmp_*.session"):
             unlink_session(path)
+
+    def _prune_finished(self) -> None:
+        now = time.monotonic()
+        for key, (saved_at, _) in list(self._finished.items()):
+            if now - saved_at > _FINISHED_TTL_SECONDS:
+                self._finished.pop(key, None)
+        while len(self._finished) > _MAX_FINISHED_CACHE:
+            oldest_key = min(self._finished, key=lambda item: self._finished[item][0])
+            self._finished.pop(oldest_key, None)
 
     def list_saved(self) -> list[str]:
         if not self.session_dir.is_dir():
@@ -257,9 +270,10 @@ class SessionLoginService:
 
     def poll(self, login_id: str) -> LoginResult:
         """读取二维码登录状态；前端定时调用，结果来自内存中的 pending/finished。"""
+        self._prune_finished()
         finished = self._finished.get(login_id)
         if finished is not None:
-            return finished
+            return finished[1]
         pending = self._require_pending(login_id)
         if pending.error:
             raise ValueError(pending.error)
@@ -297,7 +311,8 @@ class SessionLoginService:
                 return
             try:
                 pending.result = await self._finalize(pending)
-                self._finished[pending.login_id] = pending.result
+                self._finished[pending.login_id] = (time.monotonic(), pending.result)
+                self._prune_finished()
             except Exception as error:
                 pending.error = str(error) or "保存 session 失败"
             return

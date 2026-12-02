@@ -24,7 +24,6 @@ _MANIFEST_ACCEPT = ", ".join(
         "application/vnd.docker.distribution.manifest.v2+json",
     )
 )
-logger = get_logger(__name__)
 
 
 def _http_json(url: str, headers: dict[str, str], timeout: float = 5.0) -> dict | None:

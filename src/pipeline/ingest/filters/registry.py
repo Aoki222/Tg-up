@@ -1,6 +1,7 @@
 """临时文件过滤器注册中心（提供 O(1) 预分流与按需匹配）。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from .base import FilterResult, TransientFilter
@@ -10,6 +11,37 @@ from .youtube import YouTubeFilter
 
 # 末尾已是正式后缀、中间仍带着这些标记的，也是还没写完的文件，例如 file.tmp.ts。
 _INNER_TRANSIENT_SUFFIXES = frozenset({".tmp", ".part", ".temp"})
+
+
+def _hidden_check_parts(
+    file_path: Path, relative_to: Path | Sequence[Path] | None
+) -> tuple[str, ...]:
+    """隐藏目录检查只看监听根/路由之下的部分，不看根上面的祖先目录。"""
+    if relative_to is None:
+        return file_path.parts
+    if isinstance(relative_to, Path):
+        roots: tuple[Path, ...] = (relative_to,)
+    else:
+        roots = tuple(relative_to)
+    try:
+        resolved = file_path.resolve()
+    except OSError:
+        resolved = file_path
+    best: tuple[str, ...] | None = None
+    best_depth = -1
+    for root in roots:
+        try:
+            root_resolved = root.resolve()
+            if resolved.is_relative_to(root_resolved) and len(root_resolved.parts) > best_depth:
+                best_depth = len(root_resolved.parts)
+                best = resolved.relative_to(root_resolved).parts
+        except (OSError, ValueError):
+            continue
+    if best is not None:
+        return best
+    if file_path.is_absolute():
+        return (file_path.name,)
+    return file_path.parts
 
 
 class FilterRegistry:
@@ -26,12 +58,18 @@ class FilterRegistry:
         """方便后续扩展动态注册新来源平台。"""
         self._platform_filters.append(flt)
 
-    def check(self, file_path: Path) -> FilterResult:
+    def check(
+        self, file_path: Path, *, relative_to: Path | Sequence[Path] | None = None
+    ) -> FilterResult:
         name = file_path.name
         suffix = file_path.suffix.lower()
 
         # Step 1: 隐藏文件与隐藏目录中的临时文件（如 .metube/... 或 ._xxx，排除当前路径符 '.' 和 '..'）
-        if any(part.startswith(".") and part not in {".", ".."} for part in file_path.parts):
+        # 只检查监听根之下的部分，根自身及其祖先目录带点不算。
+        if any(
+            part.startswith(".") and part not in {".", ".."}
+            for part in _hidden_check_parts(file_path, relative_to)
+        ):
             return FilterResult(
                 is_transient=True,
                 source_platform="generic",
@@ -75,11 +113,15 @@ class FilterRegistry:
 _default_registry = FilterRegistry()
 
 
-def check_transient_file(file_path: Path) -> FilterResult:
+def check_transient_file(
+    file_path: Path, *, relative_to: Path | Sequence[Path] | None = None
+) -> FilterResult:
     """对外的统一入口，返回包含拦截原因的详细结果。"""
-    return _default_registry.check(file_path)
+    return _default_registry.check(file_path, relative_to=relative_to)
 
 
-def is_transient_file(file_path: Path) -> bool:
+def is_transient_file(
+    file_path: Path, *, relative_to: Path | Sequence[Path] | None = None
+) -> bool:
     """快捷布尔判断。"""
-    return _default_registry.check(file_path).is_transient
+    return _default_registry.check(file_path, relative_to=relative_to).is_transient

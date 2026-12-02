@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -77,6 +78,10 @@ class _FastUploadError(Exception):
     """FastTelethon 分块阶段失败，可安全重建句柄并重试。"""
 
 
+_MAX_PARTIAL_ENTRIES = 16
+_PARTIAL_TTL_SECONDS = 1800.0
+
+
 class _FastMessageError(Exception):
     """FastTelethon 句柄已经提交到 Telegram 后的消息阶段失败。"""
 
@@ -88,6 +93,26 @@ class TelegramTransport:
         self.telegram_client = telegram_client
         self.sender_pool = sender_pool
         self._partial: dict[str, UploadInterrupted] = {}
+        self._partial_at: dict[str, float] = {}
+
+    def _remember_partial(self, video_path: str, interrupted: UploadInterrupted) -> None:
+        self._prune_partial()
+        self._partial[video_path] = interrupted
+        self._partial_at[video_path] = time.monotonic()
+        while len(self._partial) > _MAX_PARTIAL_ENTRIES:
+            oldest = min(self._partial, key=lambda key: self._partial_at.get(key, 0.0))
+            self._forget_partial(oldest)
+
+    def _forget_partial(self, video_path: str) -> None:
+        self._partial.pop(video_path, None)
+        self._partial_at.pop(video_path, None)
+
+    def _prune_partial(self) -> None:
+        now = time.monotonic()
+        for key in list(self._partial):
+            saved_at = self._partial_at.get(key)
+            if saved_at is not None and now - saved_at > _PARTIAL_TTL_SECONDS:
+                self._forget_partial(key)
 
     async def invalidate_pool(self) -> None:
         """主连接断开或网络异常时，将底层连接池中的连接置为脏并清理。"""
@@ -129,13 +154,13 @@ class TelegramTransport:
                     self._send_fast(task, files, on_progress, fast_workers=fast_workers),
                     timeout=timeout_seconds,
                 )
-                self._partial.pop(video_path, None)
+                self._forget_partial(video_path)
                 return result
             except UploadInterrupted as interrupted:
                 if _is_parts_invalid(interrupted):
-                    self._partial.pop(video_path, None)
+                    self._forget_partial(video_path)
                     return SendOversized(limits.PARTS_INVALID_REASON)
-                self._partial[video_path] = interrupted
+                self._remember_partial(video_path, interrupted)
                 logger.warning(
                     "FastTelethon 连接断开，已保留 %s/%s 个分片，等重连后继续: %s",
                     len(interrupted.done),
@@ -171,13 +196,14 @@ class TelegramTransport:
                     logger.warning("大文件分块上传失败，不回退原生单连接: %s", video_path)
                     return SendFailed(str(error))
                 logger.warning("FastTelethon 连续失败，回退原生 send_file: %s", video_path)
-                self._partial.pop(video_path, None)
+                self._forget_partial(video_path)
                 return await self._send_native(task, files, timeout_seconds, on_progress)
             except _FastMessageError as error:
                 return _classify_send_error(error.__cause__ or error, "FastTelethon 消息提交失败")
             except FloodWaitError as flood_error:
                 return SendRetryLater(flood_error.seconds)
             except TimeoutError:
+                await self.invalidate_pool()
                 return SendFailed("FastTelethon 上传超时，未自动重发以避免重复消息")
             except Exception as error:
                 if _is_disconnect_error(error):
@@ -213,6 +239,7 @@ class TelegramTransport:
                     if on_progress is not None:
                         on_progress(base + current, total_size)
 
+                self._prune_partial()
                 saved = self._partial.get(path)
                 file_size = Path(path).stat().st_size
                 resume_id = None
@@ -246,7 +273,7 @@ class TelegramTransport:
         attributes = await attributes_task
 
         thumb_handle = await self._upload_thumb(
-            video_path, page_path, need_preview=task.policy.need_preview
+            video_path, page_path, need_preview=task.policy.need_preview, task_id=task.id
         )
         try:
             return await self._submit_media(
@@ -290,7 +317,7 @@ class TelegramTransport:
         video_path = task.artifacts.video_path or files[0]
         page_path = task.artifacts.page_path
         thumb_handle = await self._upload_thumb(
-            video_path, page_path, need_preview=task.policy.need_preview
+            video_path, page_path, need_preview=task.policy.need_preview, task_id=task.id
         )
         attributes = await asyncio.to_thread(extract_video_attributes, video_path)
 
@@ -373,6 +400,7 @@ class TelegramTransport:
         video_path: str,
         page_path: str | None = None,
         need_preview: bool = True,
+        task_id: int | None = None,
     ):
         """确保本地有 _thumb.jpg 并上传，返回 InputFile 句柄。
 
@@ -382,10 +410,13 @@ class TelegramTransport:
             return None
         try:
             from ..utils.video_preview import resolve_thumb_path, VideoThumbnail
-            thumb_file = resolve_thumb_path(video_path)
+
+            page_dir = Path(page_path).parent if page_path else None
+            thumb_file = resolve_thumb_path(video_path, page_dir=page_dir, task_id=task_id)
             if not thumb_file.is_file():
-                await VideoThumbnail().ensure_thumbnail_async(
-                    Path(video_path), Path(page_path) if page_path else None
+                await VideoThumbnail(page_dir=page_dir, task_id=task_id).ensure_thumbnail_async(
+                    Path(video_path),
+                    Path(page_path) if page_path else None,
                 )
             if thumb_file.is_file():
                 # 走分块上传的连接池。client.upload_file 占用主连接，会和正在进行的并发分块抢同一条链路。

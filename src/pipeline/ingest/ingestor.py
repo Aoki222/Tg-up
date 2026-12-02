@@ -27,7 +27,7 @@ from ...logger import get_logger
 from ...ports.rescheduler import Rescheduler
 from ...utils.topic_creactor import TopicCreator, TopicSessionUnavailable
 from .filters import check_transient_file
-from .policy import IngestPolicy, _PREVIEWABLE_SUFFIXES, _chat_id_of, _route_dest, path_is_inside_roots, watch_roots
+from .policy import IngestPolicy, _PREVIEWABLE_SUFFIXES, _chat_id_of, _hidden_roots, _route_dest, path_is_inside_roots, watch_roots
 from .preview import PreviewJob, PreviewPool
 
 logger = get_logger(__name__)
@@ -94,6 +94,7 @@ async def wait_until_file_stable(
         ):
             return last_size
         last_size = again.st_size
+        last_mtime = again.st_mtime
 
     stable_hits = 1
     while stable_hits < stable_rounds:
@@ -102,14 +103,18 @@ async def wait_until_file_stable(
             return None
         await asyncio.sleep(check_interval)
         try:
-            current_size = file_path.stat().st_size
+            current_stat = file_path.stat()
         except OSError:
             return None
-        if current_size == last_size:
+        if (
+            current_stat.st_size == last_size
+            and abs(current_stat.st_mtime - last_mtime) < _STABLE_MTIME_SECONDS
+        ):
             stable_hits += 1
         else:
             stable_hits = 1
-            last_size = current_size
+            last_size = current_stat.st_size
+            last_mtime = current_stat.st_mtime
     return last_size
 
 
@@ -242,7 +247,7 @@ class FileIngestor:
                 "file_path": path_str,
             }
 
-        transient_res = check_transient_file(resolved_path)
+        transient_res = check_transient_file(resolved_path, relative_to=_hidden_roots(settings))
         if transient_res.is_transient:
             return {
                 "ok": False,
@@ -334,7 +339,11 @@ class FileIngestor:
             try:
                 policy = replace(policy, after_success=AfterSuccess(after_success))
             except ValueError:
-                pass
+                return {
+                    "ok": False,
+                    "reason": f"无效的上传后处理策略: {after_success}",
+                    "file_path": path_str,
+                }
 
         file_name = resolved_path.name
         folder_name = resolved_path.parent.name

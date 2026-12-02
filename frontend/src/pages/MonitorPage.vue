@@ -4,7 +4,7 @@
  * 左右绝对等高、各自独立局部滑动，无整页滚动。
  */
 
-import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
 import WorkerPanel from "../components/WorkerPanel.vue";
@@ -15,7 +15,7 @@ import ManualDispatchModal from "../components/ManualDispatchModal.vue";
 import SettingsPage from "./SettingsPage.vue";
 import WorkHeader from "../components/WorkHeader.vue";
 import WatchDock from "../components/WatchDock.vue";
-import { authRequired, fetchAuthStatus, fetchSystemVersion, fetchWorkers } from "../api";
+import { authRequired, clearSettingsCache, fetchAuthStatus, fetchSystemVersion, fetchWorkers } from "../api";
 import { useTaskBoard } from "../composables/useTaskBoard";
 import { useSuccessHistory } from "../composables/useSuccessHistory";
 import { useTelegramIdentity } from "../composables/useTelegramIdentity";
@@ -97,7 +97,12 @@ function onResizeStart(e: MouseEvent): void {
 const settingsOpen = ref(false);
 const settingsRendered = ref(false);
 watch(settingsOpen, (open) => {
-  if (open) settingsRendered.value = true;
+  if (!open) return;
+  const alreadyMounted = settingsRendered.value;
+  settingsRendered.value = true;
+  if (alreadyMounted && !settingsDirty.value) {
+    void nextTick(() => settingsRef.value?.reloadToml(true));
+  }
 }, { immediate: true });
 const settingsDirty = ref(false);
 const workerModalOpen = ref(false);
@@ -125,6 +130,7 @@ watch(authRequired, (blocked) => {
 const versionInfo = ref<SystemVersionInfo | null>(null);
 const workers = ref<WorkerSnapshot[]>([]);
 let workerTimer = 0;
+let pageActive = false;
 
 async function refreshWorkers(): Promise<void> {
   if (authRequired.value) return;
@@ -133,6 +139,13 @@ async function refreshWorkers(): Promise<void> {
   } catch {
     // 忽略异常
   }
+}
+
+async function pollWorkersIfPanelIdle(): Promise<void> {
+  if (workerModalOpen.value || (isPhone.value && phonePane.value === "workers")) {
+    return;
+  }
+  await refreshWorkers();
 }
 
 const {
@@ -181,34 +194,53 @@ function closeDock(): void {
   else dockOpen.value = false;
 }
 
-dockMedia.addEventListener("change", applyDock);
+function activatePage(): void {
+  if (pageActive) return;
+  pageActive = true;
+  window.addEventListener("keydown", onKeydown);
+  void pollWorkersIfPanelIdle();
+  workerTimer = window.setInterval(() => {
+    void pollWorkersIfPanelIdle();
+  }, 2000);
+}
+
+function deactivatePage(): void {
+  if (!pageActive) return;
+  pageActive = false;
+  window.removeEventListener("keydown", onKeydown);
+  if (workerTimer) {
+    window.clearInterval(workerTimer);
+    workerTimer = 0;
+  }
+}
 
 onMounted(() => {
-  window.addEventListener("keydown", onKeydown);
+  dockMedia.addEventListener("change", applyDock);
+  activatePage();
   void refreshIdentity();
-  void refreshWorkers();
-  workerTimer = window.setInterval(() => {
-    void refreshWorkers();
-  }, 2000);
   void fetchSystemVersion().then((info) => {
     versionInfo.value = info;
   }).catch(() => undefined);
 });
 
+onActivated(() => {
+  activatePage();
+});
+
 onUnmounted(() => {
-  window.removeEventListener("keydown", onKeydown);
+  deactivatePage();
   dockMedia.removeEventListener("change", applyDock);
-  if (workerTimer) {
-    window.clearInterval(workerTimer);
-    workerTimer = 0;
-  }
 });
 
 onDeactivated(() => {
+  deactivatePage();
   showSessionForm.value = false;
   successOpen.value = false;
   workerModalOpen.value = false;
   policyModalOpen.value = false;
+  manualDispatchOpen.value = false;
+  settingsOpen.value = false;
+  settingsHeld = false;
 });
 
 const liveSpeed = computed(() => {
@@ -282,6 +314,7 @@ async function handleSaveToml(): Promise<void> {
 }
 
 async function onPolicySaved(): Promise<void> {
+  clearSettingsCache();
   await reloadWatch(true);
 }
 
@@ -354,7 +387,34 @@ const activeWorkersCount = computed(() =>
 
 const totalWorkersCount = computed(() => uploadWorkers.value.length);
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function hasVisibleElPopup(): boolean {
+  const nodes = document.querySelectorAll<HTMLElement>(".el-message-box__wrapper, .el-overlay-dialog");
+  for (const node of nodes) {
+    if (node.style.display !== "none" && node.offsetParent !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    if (hasVisibleElPopup()) return;
+    if (manualDispatchOpen.value) manualDispatchOpen.value = false;
+    else if (policyModalOpen.value) policyModalOpen.value = false;
+    else if (workerModalOpen.value) workerModalOpen.value = false;
+    else if (successOpen.value) closeSuccess();
+    else if (settingsOpen.value) closeSettings();
+    else if (showSessionForm.value) closeSessionForm();
+    return;
+  }
+  if (isEditableTarget(event.target)) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
     event.preventDefault();
     if (isPhone.value) phonePane.value = phonePane.value === "dock" ? "tasks" : "dock";
@@ -365,12 +425,6 @@ function onKeydown(event: KeyboardEvent): void {
   } else if ((event.metaKey || event.ctrlKey) && event.key === ",") {
     event.preventDefault();
     openSettings("telegram");
-  } else if (event.key === "Escape") {
-    if (policyModalOpen.value) policyModalOpen.value = false;
-    else if (workerModalOpen.value) workerModalOpen.value = false;
-    else if (successOpen.value) closeSuccess();
-    else if (settingsOpen.value) closeSettings();
-    else if (showSessionForm.value) closeSessionForm();
   }
 }
 

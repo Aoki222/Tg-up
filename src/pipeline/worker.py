@@ -19,6 +19,7 @@ from typing import Awaitable, Callable
 
 from ..adapters.task_store import TaskRepository
 from .ingest.filters import check_transient_file
+from .ingest.policy import _hidden_roots
 from ..domain import limits
 from ..domain.concurrency import ConcurrencyGate
 from ..domain.progress import make_progress
@@ -116,6 +117,8 @@ class UploadWorker:
     def cancel_inflight(self, task_ids: list[int]) -> None:
         """超时回收已经作废租约。取消还在发送的协程，避免它稍后把成功写回去。"""
         for task_id in task_ids:
+            self._byte_progress.pop(task_id, None)
+            self._forget_progress(task_id)
             job = self._inflight.get(task_id)
             if job is not None and not job.done():
                 job.cancel()
@@ -139,7 +142,9 @@ class UploadWorker:
             if queued_item is None:
                 self.task_queue.task_done()
                 continue
-            await self.task_repository.release_task(queued_item.id, reason)
+            await self.task_repository.release_task(
+                queued_item.id, reason, claim_token=queued_item.claim_token
+            )
             self._forget_progress(queued_item.id)
             self.task_queue.task_done()
         # 清空后队列必有空位，放入停止哨兵
@@ -177,7 +182,10 @@ class UploadWorker:
                 self._forget_progress(task.id)
                 logger.warning("[%s] 超过 2GB，不由 Bot 上传: %s", self.worker_name, task.file_path)
                 return
-            transient = check_transient_file(Path(task.artifacts.video_path or task.file_path))
+            transient = check_transient_file(
+                Path(task.artifacts.video_path or task.file_path),
+                relative_to=_hidden_roots(self.settings_hub.get()),
+            )
             if transient.is_transient:
                 reason = transient.reason or "临时文件，不上传"
                 logger.warning("[%s] 跳过临时文件，不再重试: %s (%s)", self.worker_name, task.file_path, reason)
@@ -211,13 +219,30 @@ class UploadWorker:
                     logger.warning("[%s] 租约已失效，放弃上传: %s", self.worker_name, task.file_name)
                     return
                 self._emit_progress(task, 0, max(task.file_size, 1), "uploading")
+                last_hb_at = time.monotonic()
+                last_hb_bytes = 0.0
+                hb_tasks: set[asyncio.Task] = set()
+
+                def on_upload_progress(current: float, total: float) -> None:
+                    nonlocal last_hb_at, last_hb_bytes
+                    self._emit_progress(task, current, total, "uploading")
+                    now = time.monotonic()
+                    if current > last_hb_bytes and now - last_hb_at >= 30.0:
+                        last_hb_at = now
+                        last_hb_bytes = float(current)
+                        touch = getattr(self.task_repository, "touch_uploading", None)
+                        if touch is not None:
+                            hb_task = asyncio.create_task(
+                                self._safe_touch_uploading(touch, task.id, task.claim_token)
+                            )
+                            hb_tasks.add(hb_task)
+                            hb_task.add_done_callback(hb_tasks.discard)
+
                 resume_failures = 0
                 result = await self.transport.send(
                     task,
                     settings.upload_timeout_seconds,
-                    on_progress=lambda current, total: self._emit_progress(
-                        task, current, total, "uploading"
-                    ),
+                    on_progress=on_upload_progress,
                 )
                 while isinstance(result, SendDisconnected):
                     resume_failures += 1
@@ -226,9 +251,7 @@ class UploadWorker:
                     result = await self.transport.send(
                         task,
                         settings.upload_timeout_seconds,
-                        on_progress=lambda current, total: self._emit_progress(
-                            task, current, total, "uploading"
-                        ),
+                        on_progress=on_upload_progress,
                     )
                 if isinstance(result, SendOk):
                     owned = await self.task_repository.mark_task_succeeded(
@@ -311,6 +334,7 @@ class UploadWorker:
             await self._handle_upload_failure(task, str(error))
             await self._notify_slice_if_exhausted(task)
         finally:
+            self._byte_progress.pop(task.id, None)
             self.task_queue.task_done()
             if self.on_task_finished is not None:
                 try:
@@ -390,6 +414,12 @@ class UploadWorker:
             logger.warning("[%s] 重连多次失败，任务回队列: %s", self.worker_name, task.file_path)
             return True
         return False
+
+    async def _safe_touch_uploading(self, touch, task_id: int, claim_token: str | None) -> None:
+        try:
+            await touch(task_id, claim_token=claim_token)
+        except Exception:
+            logger.debug("[%s] 续租心跳失败 task=%s", self.worker_name, task_id, exc_info=True)
 
     def _emit_progress(
         self,

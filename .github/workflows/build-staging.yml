@@ -63,6 +63,7 @@ jobs:
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
+          pnpm test
           pnpm run build
 
   build-staging:

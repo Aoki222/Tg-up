@@ -40,11 +40,13 @@ def register(app: FastAPI) -> None:
         data = payload.model_dump()
         revision = data.pop("revision", None)
         try:
-            return hub.save_from_payload(data, expected_revision=revision)
+            saved = hub.save_from_payload(data, expected_revision=revision)
         except SettingsConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except Exception as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        fs_browser.invalidate()
+        return saved
 
     # 快捷切换 L1：全局自动监控总开关
     @app.post("/api/settings/watch/toggle", dependencies=[Depends(require_token)])
@@ -59,10 +61,12 @@ def register(app: FastAPI) -> None:
                 root["enabled"] = new_state
 
         saved = hub.mutate(apply)
+        fs_browser.invalidate()
         new_state = saved.get("watch_enabled", True)
         return {
             "watch_enabled": new_state,
             "observer_roots": saved.get("observer_roots", []),
+            "revision": saved.get("revision"),
         }
 
     # 快捷切换 L2：单个物理根路径启停
@@ -91,10 +95,12 @@ def register(app: FastAPI) -> None:
         saved = hub.mutate(apply)
         if saved is None:
             raise HTTPException(status_code=404, detail="未找到该物理根路径配置")
+        fs_browser.invalidate()
         return {
             "path": target_path,
             "observer_roots": saved.get("observer_roots", []),
             "watch_enabled": saved.get("watch_enabled", True),
+            "revision": saved.get("revision"),
         }
 
     # 快捷切换 L3：单个子目录路由启停
@@ -148,7 +154,8 @@ def register(app: FastAPI) -> None:
             current["routes"] = routes
 
         saved = hub.mutate(apply) or {}
-        return {"path": target_path, "routes": saved.get("routes", [])}
+        fs_browser.invalidate()
+        return {"path": target_path, "routes": saved.get("routes", []), "revision": saved.get("revision")}
 
     class RouteEdit(BaseModel):
         path: str
@@ -172,6 +179,7 @@ def register(app: FastAPI) -> None:
             ]
 
         saved = hub.mutate(apply) or {}
+        fs_browser.invalidate()
         return {"path": str(target), "routes": saved.get("routes", []), "revision": saved.get("revision")}
 
     # 浏览已映射路径下的子文件夹与文件（支持按需懒加载 + 路由与任务状态计算）。

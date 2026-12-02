@@ -9,6 +9,7 @@ const files = ref<UnmatchedFile[]>([]);
 let timer = 0;
 let inflight = false;
 let activeCount = 0;
+let stopAuthWatch: (() => void) | null = null;
 
 async function refresh(): Promise<void> {
   if (authRequired.value) return;
@@ -24,6 +25,8 @@ async function refresh(): Promise<void> {
 }
 
 function stopTimer(): void {
+  stopAuthWatch?.();
+  stopAuthWatch = null;
   window.clearInterval(timer);
   timer = 0;
 }
@@ -41,9 +44,11 @@ export function useUnmatchedPolling() {
     activeCount++;
     if (activeCount === 1) {
       if (authRequired.value) {
-        const stop = watch(authRequired, (blocked) => {
+        stopAuthWatch?.();
+        stopAuthWatch = watch(authRequired, (blocked) => {
           if (blocked) return;
-          stop();
+          stopAuthWatch?.();
+          stopAuthWatch = null;
           void refresh();
         });
       } else {

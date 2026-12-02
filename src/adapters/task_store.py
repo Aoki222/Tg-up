@@ -8,6 +8,7 @@ chat_id 因 NOT NULL 仍写入；topic_id、assigned_bot、telegram_msg_id 只�
 chat_topic 的 SQL 在 adapters.db.topics。这里的两个方法只是转调，避免一次改完所有调用方。
 """
 
+from datetime import datetime, timedelta, timezone
 import uuid
 
 from pathlib import Path
@@ -37,6 +38,18 @@ def _same_fingerprint(stored_mtime: float | None, source_mtime: float | None) ->
     if stored_mtime is None or source_mtime is None:
         return True
     return abs(float(stored_mtime) - float(source_mtime)) < _MTIME_MATCH_SECONDS
+
+
+def _local_today_utc_bounds() -> tuple[str, str]:
+    """返回本地今天 00:00 到明天 00:00 对应的 UTC 时间字符串，方便走 finished_at 索引。"""
+    local_now = datetime.now().astimezone()
+    start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return (
+        start_local.astimezone(timezone.utc).strftime(fmt),
+        end_local.astimezone(timezone.utc).strftime(fmt),
+    )
 
 
 async def _requeue_ids(database, task_ids: list[int], status: str, error_message: str) -> int:
@@ -304,6 +317,24 @@ class TaskRepository:
             await database.commit()
             return cursor.rowcount > 0
 
+    async def touch_uploading(self, task_id: int, claim_token: str | None = None) -> bool:
+        """上传有字节推进时续租，避免活跃断点续传或慢速大文件被总时长强杀。"""
+        async with get_db() as database:
+            if claim_token:
+                cursor = await database.execute(
+                    """UPDATE upload_tasks SET started_at = CURRENT_TIMESTAMP
+                       WHERE id = ? AND status = 'uploading' AND claim_token = ?""",
+                    (task_id, claim_token),
+                )
+            else:
+                cursor = await database.execute(
+                    """UPDATE upload_tasks SET started_at = CURRENT_TIMESTAMP
+                       WHERE id = ? AND status = 'uploading'""",
+                    (task_id,),
+                )
+            await database.commit()
+            return cursor.rowcount > 0
+
     async def mark_task_succeeded(
         self,
         task_id: int,
@@ -447,12 +478,16 @@ class TaskRepository:
         """成功记录分页。源文件那条切片记账不计入，各段计入。"""
         where = """status = 'success'
                    AND NOT (parent_id IS NULL AND COALESCE(slice_parts, 0) > 0)"""
+        params: list[object] = []
         if scope == "today":
-            where += " AND date(finished_at, 'localtime') = date('now', 'localtime')"
+            start_utc, end_utc = _local_today_utc_bounds()
+            where += " AND finished_at >= ? AND finished_at < ?"
+            params.extend([start_utc, end_utc])
         offset = max(0, page - 1) * page_size
         async with get_db() as database:
             async with database.execute(
-                f"SELECT COUNT(*) FROM upload_tasks WHERE {where}"
+                f"SELECT COUNT(*) FROM upload_tasks WHERE {where}",
+                params,
             ) as cursor:
                 row = await cursor.fetchone()
                 total = int(row[0] if row else 0)
@@ -463,7 +498,7 @@ class TaskRepository:
                     WHERE {where}
                     ORDER BY finished_at IS NULL, finished_at DESC, id DESC
                     LIMIT ? OFFSET ?""",
-                (page_size, offset),
+                [*params, page_size, offset],
             ) as cursor:
                 items = [dict(row) for row in await cursor.fetchall()]
         return items, total
@@ -524,50 +559,54 @@ class TaskRepository:
         """运行中兜底：作废租约，把超时任务打回 pending。返回被回收的 id，供取消在途发送。"""
         limit = _bot_limit()
         async with get_db() as database:
+            await database.execute("BEGIN IMMEDIATE")
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'uploading' AND started_at < datetime('now', ?)
-                   UNION
-                   SELECT id FROM upload_tasks
-                   WHERE status = 'assigned' AND assigned_at < datetime('now', ?)""",
-                (
-                    f"-{uploading_timeout_seconds} seconds",
-                    f"-{assigned_timeout_seconds} seconds",
-                ),
+                   WHERE status = 'uploading' AND started_at < datetime('now', ?)""",
+                (f"-{uploading_timeout_seconds} seconds",),
             ) as cursor:
-                task_ids = [int(row[0]) for row in await cursor.fetchall()]
-            if not task_ids:
+                uploading_ids = [int(row[0]) for row in await cursor.fetchall()]
+            async with database.execute(
+                """SELECT id FROM upload_tasks
+                   WHERE status = 'assigned' AND assigned_at < datetime('now', ?)""",
+                (f"-{assigned_timeout_seconds} seconds",),
+            ) as cursor:
+                assigned_ids = [int(row[0]) for row in await cursor.fetchall()]
+            if not uploading_ids and not assigned_ids:
+                await database.rollback()
                 return []
-            await database.execute(
-                """UPDATE upload_tasks SET
-                   status = CASE
-                       WHEN file_size > ? AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
-                           THEN 'oversized'
-                       ELSE 'pending'
-                   END,
-                   assigned_worker = NULL,
-                   assigned_at = NULL, started_at = NULL, claim_token = NULL,
-                   error_msg = 'timeout recovered'
-                   WHERE status = 'uploading'
-                     AND started_at < datetime('now', ?)""",
-                (limit, f"-{uploading_timeout_seconds} seconds"),
-            )
-            await database.execute(
-                """UPDATE upload_tasks SET
-                   status = CASE
-                       WHEN file_size > ? AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
-                           THEN 'oversized'
-                       ELSE 'pending'
-                   END,
-                   assigned_worker = NULL,
-                   assigned_at = NULL, started_at = NULL, claim_token = NULL,
-                   error_msg = 'assigned timeout recovered'
-                   WHERE status = 'assigned'
-                     AND assigned_at < datetime('now', ?)""",
-                (limit, f"-{assigned_timeout_seconds} seconds"),
-            )
+            if uploading_ids:
+                placeholders = ",".join("?" for _ in uploading_ids)
+                await database.execute(
+                    f"""UPDATE upload_tasks SET
+                       status = CASE
+                           WHEN file_size > ? AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
+                               THEN 'oversized'
+                           ELSE 'pending'
+                       END,
+                       assigned_worker = NULL,
+                       assigned_at = NULL, started_at = NULL, claim_token = NULL,
+                       error_msg = 'timeout recovered'
+                       WHERE status = 'uploading' AND id IN ({placeholders})""",
+                    (limit, *uploading_ids),
+                )
+            if assigned_ids:
+                placeholders = ",".join("?" for _ in assigned_ids)
+                await database.execute(
+                    f"""UPDATE upload_tasks SET
+                       status = CASE
+                           WHEN file_size > ? AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
+                               THEN 'oversized'
+                           ELSE 'pending'
+                       END,
+                       assigned_worker = NULL,
+                       assigned_at = NULL, started_at = NULL, claim_token = NULL,
+                       error_msg = 'assigned timeout recovered'
+                       WHERE status = 'assigned' AND id IN ({placeholders})""",
+                    (limit, *assigned_ids),
+                )
             await database.commit()
-            return task_ids
+            return list(dict.fromkeys([*uploading_ids, *assigned_ids]))
 
     async def fetch_preparing_tasks(self) -> list[dict]:
         """启动时把未做完的封面任务重新丢给预览池。"""
@@ -692,6 +731,7 @@ class TaskRepository:
                    GROUP BY status"""
             ) as cursor:
                 rows = await cursor.fetchall()
+            start_utc, end_utc = _local_today_utc_bounds()
             async with database.execute(
                 """SELECT COUNT(*) FROM upload_tasks
                    WHERE status = 'success'
@@ -699,7 +739,8 @@ class TaskRepository:
                        parent_id IS NULL
                        AND COALESCE(slice_parts, 0) > 0
                      )
-                     AND date(finished_at, 'localtime') = date('now', 'localtime')"""
+                     AND finished_at >= ? AND finished_at < ?""",
+                (start_utc, end_utc),
             ) as cursor:
                 today = await cursor.fetchone()
                 counts["success_today"] = int(today[0] if today else 0)

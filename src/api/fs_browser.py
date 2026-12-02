@@ -136,6 +136,9 @@ def _sync_scan_dir(req_path: Path, allowed_roots: Sequence[Path]) -> list[RawDis
     return nodes
 
 
+_MAX_CACHE_ENTRIES = 512
+
+
 class FsBrowserService:
     """带 TTL 缓存与并发去重的异步文件浏览服务。"""
 
@@ -156,7 +159,7 @@ class FsBrowserService:
 
     async def list_roots(self, observer_paths: Sequence[Path]) -> list[RawDiskNode]:
         """异步获取根目录（10秒缓存 + 线程池）。"""
-        key = "__ROOTS__"
+        key = "__ROOTS__:" + "|".join(str(p.resolve()) for p in observer_paths)
         return await self._get_or_scan(key, _sync_scan_roots, observer_paths)
 
     async def list_dir(self, req_path: Path, allowed_roots: Sequence[Path]) -> list[RawDiskNode]:
@@ -191,8 +194,16 @@ class FsBrowserService:
                 if self._in_flight.get(key) is task:
                     self._in_flight.pop(key, None)
 
-        # 4. 写入缓存并返回
-        self._cache[key] = (time.monotonic() + self.ttl, result)
+        # 4. 写入缓存并返回（先清过期项防无限增长）
+        now_write = time.monotonic()
+        if len(self._cache) >= _MAX_CACHE_ENTRIES:
+            for cached_key, (expire_at, _) in list(self._cache.items()):
+                if now_write >= expire_at:
+                    self._cache.pop(cached_key, None)
+            while len(self._cache) >= _MAX_CACHE_ENTRIES:
+                oldest_key = min(self._cache, key=lambda item: self._cache[item][0])
+                self._cache.pop(oldest_key, None)
+        self._cache[key] = (now_write + self.ttl, result)
         return result
 
 

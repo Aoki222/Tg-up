@@ -221,7 +221,11 @@ async def issue_session(username: str, request: Request) -> str:
 
 
 async def purge_expired() -> None:
-    now = _utc_now().isoformat(sep=" ", timespec="seconds")
+    now_dt = _utc_now()
+    for key, cached in list(_SESSION_CACHE.items()):
+        if cached.expires_at <= now_dt:
+            _SESSION_CACHE.pop(key, None)
+    now = now_dt.isoformat(sep=" ", timespec="seconds")
     async with get_db() as db:
         await db.execute("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
         await db.commit()

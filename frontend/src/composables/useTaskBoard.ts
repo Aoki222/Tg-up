@@ -32,10 +32,18 @@ export function useTaskBoard() {
 
   let pollTimer = 0;
   let ghostTimer = 0;
+  let reconnectTimer = 0;
+  let reconnectAttempts = 0;
+  let rafId = 0;
+  let rafUsesTimeout = false;
+  let openingStream = false;
+  let stopAuthWatch: (() => void) | null = null;
   let source: EventSource | null = null;
   let boardFlight = false;
   let refreshAgain = false;
   let live = false;
+  const pendingProgress = new Map<number, UploadProgress>();
+  const sseUpdatedAt = new Map<number, number>();
 
   const inFlightCount = computed(
     () =>
@@ -97,10 +105,15 @@ export function useTaskBoard() {
     return existing.status === "oversized";
   }
 
-  function mergePolled(incoming: BoardTask): BoardTask {
-    // 轮询负责状态和列。同一次上传里，实时推流已经写过的进度留在界面上。
+  function mergePolled(incoming: BoardTask, pollStartedAt: number): BoardTask {
+    // 轮询负责状态和列。同一次上传里，实时推流已经写过的进度留在界面上；
+    // 若本次轮询在途期间 SSE 又推进了该任务，保留 SSE 的最新状态，防止旧快照回拨。
     const existing = items.value.find((item) => item.id === incoming.id);
-    if (!existing || existing.stage == null) return incoming;
+    if (!existing) return incoming;
+    if ((sseUpdatedAt.get(incoming.id) ?? 0) > pollStartedAt) {
+      return existing;
+    }
+    if (existing.stage == null) return incoming;
     const restarted =
       (existing.status === "pending" || existing.status === "failed") &&
       (incoming.status === "uploading" || incoming.status === "assigned");
@@ -115,6 +128,73 @@ export function useTaskBoard() {
       stage: existing.stage,
       message: existing.message,
     };
+  }
+
+  function applyProgressBatch(batch: UploadProgress[]): void {
+    if (batch.length === 0) return;
+    const next = items.value.slice();
+    const indexById = new Map(next.map((item, idx) => [item.id, idx]));
+    for (const progress of batch) {
+      const idx = indexById.get(progress.task_id);
+      const existing = idx !== undefined ? next[idx] : undefined;
+      let merged: BoardTask | null = null;
+      if (!existing) {
+        if (progress.stage === "uploading") {
+          merged = progressToTask(progress);
+        }
+      } else {
+        merged = mergeLiveBytes(existing, progress);
+      }
+      if (!merged) continue;
+      if (idx !== undefined) {
+        next[idx] = merged;
+      } else {
+        indexById.set(merged.id, next.length);
+        next.push(merged);
+      }
+    }
+    items.value = next;
+  }
+
+  function cancelScheduledFlush(): void {
+    if (!rafId) return;
+    if (rafUsesTimeout) {
+      window.clearTimeout(rafId);
+    } else if (typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    rafId = 0;
+  }
+
+  function flushPendingProgress(): void {
+    rafId = 0;
+    if (pendingProgress.size === 0) return;
+    const batch = [...pendingProgress.values()];
+    pendingProgress.clear();
+    applyProgressBatch(batch);
+  }
+
+  function scheduleFlush(): void {
+    if (rafId) return;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafUsesTimeout = false;
+      rafId = window.requestAnimationFrame(flushPendingProgress);
+    } else {
+      rafUsesTimeout = true;
+      rafId = window.setTimeout(flushPendingProgress, 16);
+    }
+  }
+
+  function enqueueProgress(progress: UploadProgress): void {
+    reconnectAttempts = 0;
+    sseUpdatedAt.set(progress.task_id, Date.now());
+    if (progress.stage === "success" || progress.stage === "failed") {
+      pendingProgress.delete(progress.task_id);
+      applyProgress(progress);
+      return;
+    }
+    pendingProgress.set(progress.task_id, progress);
+    scheduleFlush();
   }
 
   function applyProgress(progress: UploadProgress): void {
@@ -182,6 +262,7 @@ export function useTaskBoard() {
       return;
     }
     boardFlight = true;
+    const pollStartedAt = Date.now();
     const failedAt = failedPage.value;
     const oversizedAt = oversizedPage.value;
     try {
@@ -198,13 +279,27 @@ export function useTaskBoard() {
       failedTotal.value = failed.total;
       oversizedTotal.value = oversized.total;
       const combined = [...data.items, ...failed.items, ...oversized.items];
-      const byId = new Map(combined.map((item) => [item.id, mergePolled(item)]));
+      const byId = new Map(combined.map((item) => [item.id, mergePolled(item, pollStartedAt)]));
+      for (const existing of items.value) {
+        if (
+          !byId.has(existing.id) &&
+          (sseUpdatedAt.get(existing.id) ?? 0) > pollStartedAt &&
+          (existing.status === "uploading" || existing.status === "failed")
+        ) {
+          byId.set(existing.id, existing);
+        }
+      }
       const now = Date.now();
       for (const [id, ghost] of [...ghosts.entries()]) {
         if (now >= ghost.hideAt || byId.has(id)) {
           ghosts.delete(id);
         } else {
           byId.set(id, ghost.task);
+        }
+      }
+      for (const trackedId of [...sseUpdatedAt.keys()]) {
+        if (!byId.has(trackedId) && !ghosts.has(trackedId) && !pendingProgress.has(trackedId)) {
+          sseUpdatedAt.delete(trackedId);
         }
       }
       items.value = [...byId.values()];
@@ -238,37 +333,75 @@ export function useTaskBoard() {
     }
   }
 
+  function scheduleReconnect(): void {
+    if (!live || authRequired.value || reconnectTimer) return;
+    const delay = Math.min(15000, 1000 * 2 ** reconnectAttempts);
+    reconnectAttempts = Math.min(reconnectAttempts + 1, 5);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = 0;
+      connectStream();
+    }, delay);
+  }
+
+  function handleStreamError(): void {
+    if (!live || authRequired.value) return;
+    if (source && source.readyState === EventSource.CLOSED) {
+      source.close();
+      source = null;
+      scheduleReconnect();
+    }
+  }
+
+  function connectStream(): void {
+    if (!live || authRequired.value || openingStream) return;
+    if (source && source.readyState !== EventSource.CLOSED) return;
+    if (source) {
+      source.close();
+      source = null;
+    }
+    openingStream = true;
+    void openProgressStream(enqueueProgress, handleStreamError)
+      .then((opened) => {
+        openingStream = false;
+        if (!live || authRequired.value) {
+          opened.close();
+          return;
+        }
+        source = opened;
+      })
+      .catch(() => {
+        openingStream = false;
+        scheduleReconnect();
+      });
+  }
+
   function beginLive(): void {
     void refresh();
-    void openProgressStream(applyProgress).then((opened) => {
-      if (!live) {
-        opened.close();
-        return;
-      }
-      source = opened;
-    });
+    connectStream();
   }
 
   function onVisibilityOrFocus(): void {
     if (!live || authRequired.value) return;
     if (document.visibilityState === "visible") {
-      void refresh();
-      if (!source || source.readyState === EventSource.CLOSED) {
-        source?.close();
-        source = null;
-        beginLive();
+      reconnectAttempts = 0;
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = 0;
       }
+      void refresh();
+      connectStream();
     }
   }
 
   function onOnline(): void {
     if (!live || authRequired.value) return;
-    void refresh();
-    if (!source || source.readyState === EventSource.CLOSED) {
-      source?.close();
-      source = null;
-      beginLive();
+    reconnectAttempts = 0;
+    if (reconnectTimer) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
     }
+    void refresh();
+    connectStream();
   }
 
   function start(): void {
@@ -282,9 +415,11 @@ export function useTaskBoard() {
     window.addEventListener("focus", onVisibilityOrFocus);
     window.addEventListener("online", onOnline);
     if (authRequired.value) {
-      const stop = watch(authRequired, (blocked) => {
+      stopAuthWatch?.();
+      stopAuthWatch = watch(authRequired, (blocked) => {
         if (blocked || !live) return;
-        stop();
+        stopAuthWatch?.();
+        stopAuthWatch = null;
         beginLive();
       });
       return;
@@ -295,6 +430,15 @@ export function useTaskBoard() {
   function stop(): void {
     if (!live) return;
     live = false;
+    stopAuthWatch?.();
+    stopAuthWatch = null;
+    openingStream = false;
+    if (reconnectTimer) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+    }
+    cancelScheduledFlush();
+    pendingProgress.clear();
     document.removeEventListener("visibilitychange", onVisibilityOrFocus);
     window.removeEventListener("focus", onVisibilityOrFocus);
     window.removeEventListener("online", onOnline);

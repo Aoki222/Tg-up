@@ -61,7 +61,7 @@ const dispatchMode = ref<"default" | "custom">("default");
 const targetChatId = ref<number | null>(null);
 const targetTopicId = ref<number | null>(null);
 const customCaption = ref("");
-const afterSuccess = ref<"none" | "delete" | "archive">("none");
+const afterSuccess = ref<"inherit" | "keep" | "move_to_archive" | "delete">("inherit");
 const needPreview = ref<boolean | null>(null);
 
 // ── 统计计算 ───────────────────────────────────────────────────
@@ -110,7 +110,7 @@ function resetState(): void {
   dispatchMode.value = "default";
   targetTopicId.value = null;
   customCaption.value = "";
-  afterSuccess.value = "none";
+  afterSuccess.value = "inherit";
   needPreview.value = null;
 }
 
@@ -151,10 +151,16 @@ async function loadFsTreeNode(node: any, resolve: (data: FsNode[]) => void): Pro
   }
 }
 
-// 节点是否禁用勾选（正在上传中或排队中的任务不允许重复勾选投递）
+// 节点是否禁用勾选（正在上传中、已分配或排队中的任务不允许重复勾选投递，超大文件需在看板处理）
 function isNodeDisabled(data: FsNode): boolean {
   if (data.is_dir) return false;
-  return data.task_status === "uploading" || data.task_status === "pending" || data.task_status === "preparing";
+  return (
+    data.task_status === "uploading" ||
+    data.task_status === "assigned" ||
+    data.task_status === "pending" ||
+    data.task_status === "preparing" ||
+    data.task_status === "oversized"
+  );
 }
 
 // 复选框变动触发
@@ -225,16 +231,18 @@ async function handleDispatch(): Promise<void> {
   };
 
   if (dispatchMode.value === "custom") {
-    if (targetChatId.value != null) {
-      payload.chat_id = targetChatId.value;
+    if (targetChatId.value == null) {
+      ElMessage.warning(t("dispatch.needChat"));
+      return;
     }
+    payload.chat_id = targetChatId.value;
     if (targetTopicId.value != null) {
       payload.topic_id = targetTopicId.value;
     }
     if (customCaption.value.trim()) {
       payload.caption = customCaption.value.trim();
     }
-    if (afterSuccess.value !== "none") {
+    if (afterSuccess.value !== "inherit") {
       payload.after_success = afterSuccess.value;
     }
     if (needPreview.value !== null) {
@@ -371,10 +379,22 @@ async function handleDispatch(): Promise<void> {
                       {{ t("dispatch.uploaded") }}
                     </span>
                     <span
+                      v-else-if="data.task_status === 'assigned'"
+                      class="row-badge status-uploading"
+                    >
+                      {{ t("dispatch.assigned") }}
+                    </span>
+                    <span
                       v-else-if="data.task_status === 'pending' || data.task_status === 'preparing'"
                       class="row-badge status-pending"
                     >
                       {{ t("dispatch.queued") }}
+                    </span>
+                    <span
+                      v-else-if="data.task_status === 'oversized'"
+                      class="row-badge status-failed"
+                    >
+                      {{ t("dispatch.oversized") }}
                     </span>
                     <span
                       v-else-if="data.task_status === 'failed'"
@@ -535,8 +555,16 @@ async function handleDispatch(): Promise<void> {
               <label class="form-label">{{ t("dispatch.after") }}</label>
               <div class="radio-row">
                 <label class="radio-label">
-                  <input v-model="afterSuccess" type="radio" value="none" />
+                  <input v-model="afterSuccess" type="radio" value="inherit" />
+                  <span>{{ t("dispatch.followGlobal") }}</span>
+                </label>
+                <label class="radio-label">
+                  <input v-model="afterSuccess" type="radio" value="keep" />
                   <span>{{ t("dispatch.keep") }}</span>
+                </label>
+                <label class="radio-label">
+                  <input v-model="afterSuccess" type="radio" value="move_to_archive" />
+                  <span>{{ t("dispatch.archiveAfter") }}</span>
                 </label>
                 <label class="radio-label">
                   <input v-model="afterSuccess" type="radio" value="delete" />
@@ -594,7 +622,7 @@ async function handleDispatch(): Promise<void> {
 .dispatch-layer {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 1600;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1165,8 +1193,9 @@ async function handleDispatch(): Promise<void> {
 
 .radio-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .radio-label {

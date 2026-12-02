@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS upload_slices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_upload_slices_parent ON upload_slices(parent_id);
+CREATE INDEX IF NOT EXISTS idx_upload_slices_child ON upload_slices(child_task_id);
 
 CREATE TABLE IF NOT EXISTS chat_topic (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +177,7 @@ _UPLOAD_TASK_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_status_finished ON upload_tasks(status, finished_at)",
     "CREATE INDEX IF NOT EXISTS idx_status_natural ON upload_tasks(status, natural_key)",
     "CREATE INDEX IF NOT EXISTS idx_status_born ON upload_tasks(status, source_born_at)",
+    "CREATE INDEX IF NOT EXISTS idx_assigned_worker_status ON upload_tasks(assigned_worker, status)",
 )
 
 
@@ -350,6 +352,7 @@ async def _allow_oversized_status(db) -> None:
 async def _ensure_upload_task_indexes(db) -> None:
     for statement in _UPLOAD_TASK_INDEXES:
         await db.execute(statement)
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_upload_slices_child ON upload_slices(child_task_id)")
 
 
 async def _sync_upload_tasks_sequence(db) -> None:

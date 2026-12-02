@@ -8,11 +8,11 @@ import { elementLocale } from "./i18n";
 </script>
 
 <template>
-  <el-config-provider :locale="elementLocale">
+  <el-config-provider :locale="elementLocale" :z-index="3000">
     <div class="app-shell">
       <main class="main-viewport">
         <router-view v-slot="{ Component }">
-          <keep-alive include="MonitorPage,SettingsPage">
+          <keep-alive include="MonitorPage">
             <component :is="Component" />
           </keep-alive>
         </router-view>
@@ -44,7 +44,7 @@ import { elementLocale } from "./i18n";
 .session-overlay {
   position: fixed;
   inset: 0;
-  z-index: 2000;
+  z-index: 2100;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -62,43 +62,4 @@ import { elementLocale } from "./i18n";
   box-shadow: 0 24px 64px -12px rgba(18, 30, 20, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
-/* ── 统一版本更新浮层样式 ── */
-.version-tooltip-content {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-width: 260px;
-  padding: 2px;
-}
-
-.version-tooltip-title {
-  font-weight: 600;
-  color: #ffffff;
-  font-size: 12px;
-}
-
-.version-tooltip-sub {
-  font-size: 11px;
-  color: #9ca3af;
-  line-height: 1.3;
-}
-
-.version-tooltip-msg {
-  font-size: 11px;
-  color: #d1d5db;
-  line-height: 1.4;
-  word-break: break-word;
-}
-
-.version-tooltip-link {
-  font-size: 11px;
-  color: #60a5fa;
-  text-decoration: none;
-  margin-top: 4px;
-  display: inline-block;
-}
-
-.version-tooltip-link:hover {
-  text-decoration: underline;
-}
 </style>

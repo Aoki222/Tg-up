@@ -10,15 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Callable, Coroutine
+from typing import Any, Callable, Coroutine
 
 from telethon import TelegramClient
 from telethon.network import MTProtoSender
-
-from ..logger import get_logger
-
-if TYPE_CHECKING:
-    pass
 
 from ..logger import get_logger
 from .FastTelethon import create_parallel_sender as default_create_sender
@@ -32,7 +27,7 @@ class SenderPool:
         client: TelegramClient,
         max_senders: int = 6,
         idle_timeout: float = 120.0,
-        sender_factory: Callable[[TelegramClient], Coroutine[any, any, MTProtoSender]] | None = None,
+        sender_factory: Callable[[TelegramClient], Coroutine[Any, Any, MTProtoSender]] | None = None,
     ) -> None:
         self.client = client
         self.max_senders = max(1, int(max_senders))

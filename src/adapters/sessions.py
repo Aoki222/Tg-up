@@ -18,6 +18,7 @@ from telethon import TelegramClient
 
 from ..domain.telegram_credentials import credentials_ready
 from ..logger import get_logger
+from .session_login import parse_proxy
 
 logger = get_logger(__name__)
 
@@ -67,8 +68,9 @@ class ReconnectStatus:
 class SessionPool:
     """按 sessions/ 目录动态持有已连接的 TelegramClient。"""
 
-    def __init__(self, session_dir: Path, api_id: int, api_hash: str):
+    def __init__(self, session_dir: Path, api_id: int, api_hash: str, proxy_url: str | None = None):
         self.session_dir = session_dir
+        self.proxy = parse_proxy(proxy_url)
         self.api_id = int(api_id)
         self.api_hash = (api_hash or "").strip()
         self.clients: dict[str, TelegramClient] = {}
@@ -113,11 +115,11 @@ class SessionPool:
         return list_session_files(self.session_dir)
 
     def any_client(self) -> TelegramClient | None:
-        """给话题创建用：哪个账号在线都行。池空时返回 None。"""
+        """给话题创建用：哪个账号在线都行。全部断线或池空时返回 None。"""
         for name, client in self.clients.items():
             if client.is_connected() and not self.is_reconnecting(name):
                 return client
-        return next(iter(self.clients.values()), None)
+        return None
 
     def reconnect_snapshot(self, name: str) -> dict:
         """返回指定 Worker 的重连状态，供 API 看板展示。"""
@@ -189,7 +191,9 @@ class SessionPool:
         if status.attempt >= RECONNECT_MAX_ATTEMPTS and time.monotonic() >= status.next_at:
             status.attempt = 0
         status.attempt += 1
-        client = existing or TelegramClient(str(session_path), self.api_id, self.api_hash)
+        client = existing or TelegramClient(
+            str(session_path), self.api_id, self.api_hash, proxy=self.proxy
+        )
         try:
             if not client.is_connected():
                 await asyncio.wait_for(client.connect(), timeout=8)
@@ -238,6 +242,9 @@ class SessionPool:
         self.usernames.pop(name, None)
         self.kinds.pop(name, None)
         self.reconnect.pop(name, None)
+        lock = self._name_locks.get(name)
+        if lock is not None and not lock.locked():
+            self._name_locks.pop(name, None)
         if client is None:
             return
         try:

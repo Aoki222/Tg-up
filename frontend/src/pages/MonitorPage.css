@@ -34,34 +34,6 @@
   cursor: pointer;
 }
 
-.auth-banner {
-  background: #fef2f2;
-  border: 1px solid rgba(239, 68, 68, 0.28);
-  color: #b91c1c;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.auth-banner button {
-  margin-left: 8px;
-  color: #b91c1c;
-  background: #ffffff;
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  padding: 3px 10px;
-  border-radius: var(--radius-sm, 6px);
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  white-space: nowrap;
-}
-
-.auth-banner button:hover {
-  background: #dc2626;
-  color: #ffffff;
-  border-color: #dc2626;
-}
-
 .unmatched-banner {
   border: 1px solid #f3d7a1;
   background: #fdf5ea;
@@ -264,7 +236,7 @@
 .session-overlay {
   position: fixed;
   inset: 0;
-  z-index: 4000;
+  z-index: 1800;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -275,7 +247,7 @@
 }
 
 .session-overlay {
-  z-index: 2000;
+  z-index: 2100;
 }
 
 .settings-modal {

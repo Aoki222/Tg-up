@@ -148,6 +148,7 @@ function snapshotOf(config: UploadConfig): string {
         topic_mode: item.topic_mode ?? null,
         topic_id: item.topic_id ?? null,
         enabled: item.enabled !== false,
+        settle_delay_seconds: item.settle_delay_seconds ?? 0,
         platform: item.platform || "telegram",
         dest_id: item.dest_id || (item.chat_id ? String(item.chat_id) : ""),
       }))
@@ -368,10 +369,10 @@ watch(dirty, (value) => emit("update:dirty", value), { immediate: true });
 // ── 数据加载与保存 ─────────────────────────────────────────────
 
 /** 从服务端获取当前生效的 upload.toml 配置 */
-async function load(): Promise<void> {
+async function load(force = false): Promise<void> {
   loading.value = true;
   try {
-    applyServer(await fetchSettings());
+    applyServer(await fetchSettings(force));
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : t("config.loadFailed"));
   } finally {
@@ -382,6 +383,10 @@ async function load(): Promise<void> {
 /** 提交表单保存配置到 upload.toml */
 async function submit(): Promise<void> {
   if (!dirty.value) {
+    return;
+  }
+  if (form.grid_layout?.trim() && !globalGridParsed.value.valid) {
+    ElMessage.error(globalGridParsed.value.text);
     return;
   }
   saving.value = true;
@@ -481,6 +486,7 @@ onMounted(() => {
 
 defineExpose({
   dirty,
+  load,
   openRouteSettings,
   submit,
   saving,
@@ -1566,10 +1572,6 @@ defineExpose({
   border-color: #28995a;
 }
 
-.config-block {
-  min-width: 0;
-}
-
 .hint {
   margin-bottom: 18px;
 }
@@ -1584,27 +1586,12 @@ defineExpose({
   border-top: 1px solid var(--border-light);
 }
 
-.section-title {
-  margin: 0 0 12px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.section-title.later {
-  margin-top: 16px;
-}
-
 .route-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin: 14px 0 6px;
-}
-
-.route-head .section-title {
-  margin: 0;
 }
 
 .route-hint,

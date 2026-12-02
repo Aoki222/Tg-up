@@ -23,35 +23,58 @@ logger = get_logger(__name__)
 class WatchdogEventAdapter(FileSystemEventHandler):
     """职责：把 watchdog 线程事件转交到 asyncio 主循环。"""
 
-    def __init__(self, event_loop: asyncio.AbstractEventLoop, handle_new_file: Callable[[Path], Awaitable[None]]):
+    def __init__(
+        self,
+        event_loop: asyncio.AbstractEventLoop,
+        handle_new_file: Callable[[Path], Awaitable[None]],
+        on_dir_moved: Callable[[Path], None] | None = None,
+    ):
         super().__init__()
         self.event_loop = event_loop
         self.handle_new_file = handle_new_file
+        self.on_dir_moved = on_dir_moved
 
     def on_created(self, event) -> None:
         if not event.is_directory:
-            asyncio.run_coroutine_threadsafe(
-                self.handle_new_file(Path(event.src_path)),
-                self.event_loop,
-            )
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.handle_new_file(Path(event.src_path)),
+                    self.event_loop,
+                )
+            except RuntimeError:
+                pass
 
     def on_moved(self, event) -> None:
-        if event.is_directory:
-            return
         destination = getattr(event, "dest_path", None)
-        if destination:
+        if not destination:
+            return
+        if event.is_directory:
+            if self.on_dir_moved is not None:
+                try:
+                    self.event_loop.call_soon_threadsafe(self.on_dir_moved, Path(destination))
+                except RuntimeError:
+                    pass
+            return
+        try:
             asyncio.run_coroutine_threadsafe(
                 self.handle_new_file(Path(destination)),
                 self.event_loop,
             )
+        except RuntimeError:
+            pass
 
 
 class FolderWatcher:
     """一条 Observer 线程，多条监听路径；路径集合可热更新。"""
 
-    def __init__(self, handle_new_file: Callable[[Path], Awaitable[None]]):
+    def __init__(
+        self,
+        handle_new_file: Callable[[Path], Awaitable[None]],
+        on_dir_moved: Callable[[Path], None] | None = None,
+    ):
         self.stop_event = asyncio.Event()
         self.handle_new_file = handle_new_file
+        self.on_dir_moved = on_dir_moved
         self.observer = Observer()
         self._adapter: WatchdogEventAdapter | None = None
         self._desired: list[Path] = []
@@ -77,7 +100,9 @@ class FolderWatcher:
 
     async def run_forever(self) -> None:
         event_loop = asyncio.get_running_loop()
-        self._adapter = WatchdogEventAdapter(event_loop, self.handle_new_file)
+        self._adapter = WatchdogEventAdapter(
+            event_loop, self.handle_new_file, on_dir_moved=self.on_dir_moved
+        )
         self._sync_observer()
         self.observer.start()
         try:

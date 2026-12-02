@@ -293,7 +293,9 @@ class SliceService:
         remove_tree(directory)
         directory.mkdir(parents=True, exist_ok=True)
         await self.repository.set_oversized_note(parent_id, MSG_CUTTING)
-        need = source.stat().st_size
+        source_size = source.stat().st_size
+        # 切出整份后，concat 或 faststart 还要再写一次临时段，按额外最高 2GB 峰值预留空间。
+        need = source_size + min(source_size, 2 * 1024 * 1024 * 1024)
         if not directory_has_room(directory, need):
             remove_tree(directory)
             await self.repository.set_oversized_note(parent_id, MSG_NO_DISK, clear_parts=True)
@@ -447,12 +449,9 @@ class SliceService:
         return False, False
 
     def _part_after_success(self, parent: dict) -> str:
-        settings = self.settings_hub.get()
-        raw = getattr(settings, "after_success", None)
-        text = getattr(raw, "value", raw)
-        if text in {"keep", "delete", "move_to_archive"}:
-            return str(text)
-        return str(parent.get("after_success") or "keep")
+        # 分段是 data/slices/<id>/ 下的内部临时副本，单段传完就删掉。
+        # 用户的源文件由 _finish() 按父任务自己的 after_success 收尾。
+        return "delete"
 
     async def _finish(self, parent_id: int) -> None:
         parent = await self.repository.get_task_by_id(parent_id)
@@ -467,7 +466,7 @@ class SliceService:
             await self.after_upload.handle(task)
         except Exception:
             logger.exception("切片全部完成后收尾失败 task=%s", parent_id)
-        self._remove_empty_slice_dir(parent_id)
+        remove_tree(self.slice_dir(parent_id))
         await self.repository.delete_slice_plan(parent_id)
         logger.info("切片全部上传完成 task=%s", parent_id)
 

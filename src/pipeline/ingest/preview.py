@@ -81,10 +81,14 @@ class PreviewPool:
             await asyncio.wait(self._inflight, timeout=3)
 
     async def _run_guarded(self, job: PreviewJob) -> None:
+        shutting_down = False
         try:
             async with self._gate:
                 await self._run_with_retry(job)
         except asyncio.CancelledError:
+            if not self._running:
+                shutting_down = True
+                raise
             await self.task_repository.update_preview(job.task_id, None, False, "preview cancelled")
         except NoVideoStreamError as error:
             await self._reject_unplayable(job.task_id, str(error))
@@ -96,7 +100,7 @@ class PreviewPool:
             await self.task_repository.update_preview(job.task_id, None, False, str(error))
             logger.exception("预览生成失败 task=%s", job.task_id)
         finally:
-            if self.on_settled is not None:
+            if not shutting_down and self.on_settled is not None:
                 try:
                     await self.on_settled(job.task_id)
                 except Exception:
@@ -105,7 +109,8 @@ class PreviewPool:
             current = asyncio.current_task()
             if current is not None:
                 self._inflight.discard(current)
-            self.rescheduler.request_reschedule()
+            if not shutting_down:
+                self.rescheduler.request_reschedule()
 
     async def _reject_unplayable(self, task_id: int, reason: str) -> None:
         """没有画面的文件停在失败，不再放进上传队列。"""
@@ -157,9 +162,9 @@ class PreviewPool:
         page_dir = self.settings_hub.get().page_dir
         page_path = None
         if job.need_single:
-            page_path = await FirstFramePreview(page_dir=page_dir).extract_first_frame_async(
-                job.file_path, None
-            )
+            page_path = await FirstFramePreview(
+                page_dir=page_dir, task_id=job.task_id
+            ).extract_first_frame_async(job.file_path, None)
         if job.need_content:
             settings = self.settings_hub.get()
             grid_layout = resolve_grid_layout(job.file_path, settings)
@@ -168,9 +173,10 @@ class PreviewPool:
                 show_timestamp=settings.grid_timestamp,
                 show_metadata=settings.grid_metadata,
                 page_dir=page_dir,
+                task_id=job.task_id,
             ).build_content_page_async(job.file_path, None)
         try:
-            await VideoThumbnail(page_dir=page_dir).ensure_thumbnail_async(
+            await VideoThumbnail(page_dir=page_dir, task_id=job.task_id).ensure_thumbnail_async(
                 job.file_path, Path(page_path) if page_path else None
             )
         except Exception:
