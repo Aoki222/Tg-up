@@ -127,10 +127,10 @@ async def _merge_tail(files: list[Path], parts: int, directory: Path, extension:
 
 
 async def _faststart(path: Path) -> None:
-    temp = path.with_name(path.name + ".fast")
+    temp = path.with_name(f"{path.stem}.fast{path.suffix}")
     try:
         await run_ffmpeg_command(
-            ["-i", str(path), "-c", "copy", "-movflags", "+faststart", str(temp)],
+            ["-i", str(path), "-c", "copy", "-f", "mp4", "-movflags", "+faststart", str(temp)],
             timeout=1800.0,
         )
     except Exception:
