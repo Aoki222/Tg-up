@@ -34,9 +34,10 @@ logger = get_logger(__name__)
 class SliceCutError(RuntimeError):
     """切片不能按用户要的段数完成。message 直接写到卡片上。"""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, suggested_parts: int | None = None):
         super().__init__(message)
         self.message = message
+        self.suggested_parts = suggested_parts
 
 
 @dataclass(frozen=True)
@@ -168,26 +169,30 @@ async def cut_into_parts(source: Path, directory: Path, parts: int) -> list[tupl
             "1",
             "-segment_start_number",
             "1",
-            str(pattern),
         ]
     )
+    if extension == ".mp4":
+        arguments.extend(["-segment_format_options", "movflags=+faststart"])
+    arguments.append(str(pattern))
     await run_ffmpeg_command(arguments, timeout=1800.0)
     files = sorted(directory.glob(f"seg-*{extension}"))
     if not files:
         raise SliceCutError(MSG_EMPTY)
+    merged_tail = False
     if len(files) > parts:
         files = await _merge_tail(files, parts, directory, extension)
+        merged_tail = True
     if len(files) != parts:
         raise SliceCutError(msg_keyframes(len(files)))
-    if extension == ".mp4":
-        for path in files:
-            await _faststart(path)
+    if extension == ".mp4" and merged_tail:
+        # 其余分段已在 segment 阶段一步写入 faststart，只需补齐合并后的最后一段
+        await _faststart(files[-1])
     sizes = [path.stat().st_size for path in files]
     if any(exceeds_bot_limit(size) for size in sizes):
         needed = parts_to_fit(parts, max(sizes))
         if needed > SLICE_MAX_PARTS:
             raise SliceCutError(MSG_TOO_DENSE)
-        raise SliceCutError(msg_need_parts(needed))
+        raise SliceCutError(msg_need_parts(needed), suggested_parts=needed)
     renamed: list[tuple[Path, int]] = []
     for index, path in enumerate(files, start=1):
         target = directory / segment_filename(source, index, parts, extension)

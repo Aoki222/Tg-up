@@ -110,30 +110,43 @@ class SliceService:
         await self.request(task_id, parts)
 
     async def continue_upload(self, parent_id: int) -> str:
-        """从失败的那一段接着传，不重新切片。"""
+        """把所有失败的分段一次性恢复排队，不重新切片。"""
         row = await self.repository.get_task_by_id(parent_id)
         if row is None:
             return "not_found"
         if str(row.get("status")) != "oversized":
             return "not_oversized"
-        failed = await self.repository.failed_slice(parent_id)
-        if failed is None:
+        slices = await self.repository.list_slices(parent_id)
+        failed_rows = [item for item in slices if str(item.get("status")) == "failed"]
+        if not failed_rows:
             return "not_failed"
-        segment = Path(str(failed.get("segment_path") or ""))
-        if not segment.is_file():
-            return "missing_file"
-        child_id = failed.get("child_task_id")
-        if child_id:
-            queued = await self.repository.requeue_slice_child(int(child_id))
-            if not queued:
-                return "not_failed"
-            await self.repository.mark_slice(int(failed["id"]), "queued", int(child_id))
-        else:
-            await self._insert_child(row, failed)
-        count = int(failed["part_count"])
+        resumed = 0
+        missing = False
+        for failed in failed_rows:
+            segment = Path(str(failed.get("segment_path") or ""))
+            if not segment.is_file():
+                missing = True
+                continue
+            child_id = failed.get("child_task_id")
+            if child_id:
+                queued = await self.repository.requeue_slice_child(int(child_id))
+                if not queued:
+                    continue
+                await self.repository.mark_slice(int(failed["id"]), "queued", int(child_id))
+            else:
+                await self._insert_child(row, failed)
+            resumed += 1
+            logger.info(
+                "切片继续 task=%s part=%s/%s",
+                parent_id,
+                int(failed["part_index"]),
+                int(failed["part_count"]),
+            )
+        if resumed == 0:
+            return "missing_file" if missing else "not_failed"
+        count = int(failed_rows[0]["part_count"])
         await self.repository.set_oversized_note(parent_id, msg_released(count))
         self.rescheduler.request_reschedule()
-        logger.info("切片继续 task=%s part=%s/%s", parent_id, int(failed["part_index"]), count)
         return "ok"
 
     async def on_child(self, task: Task, outcome: str) -> None:
@@ -305,10 +318,40 @@ class SliceService:
         except asyncio.CancelledError:
             raise
         except SliceCutError as error:
-            remove_tree(directory)
-            await self.repository.set_oversized_note(parent_id, error.message, clear_parts=True)
-            logger.info("切片停住 task=%s: %s", parent_id, error.message)
-            return
+            suggested = error.suggested_parts
+            if (
+                self.settings_hub.get().auto_slice
+                and suggested is not None
+                and parts < suggested <= SLICE_MAX_PARTS
+            ):
+                logger.info(
+                    "自动切片码率不均，自动增加段数重试 task=%s %s -> %s",
+                    parent_id,
+                    parts,
+                    suggested,
+                )
+                remove_tree(directory)
+                directory.mkdir(parents=True, exist_ok=True)
+                try:
+                    segments = await cut_into_parts(source, directory, suggested)
+                except asyncio.CancelledError:
+                    raise
+                except SliceCutError as retry_error:
+                    remove_tree(directory)
+                    await self.repository.set_oversized_note(
+                        parent_id, retry_error.message, clear_parts=True
+                    )
+                    logger.info("切片停住 task=%s: %s", parent_id, retry_error.message)
+                    return
+                except Exception:
+                    logger.exception("ffmpeg 自动重切失败 task=%s", parent_id)
+                    await self._mark_interrupted(parent_id)
+                    return
+            else:
+                remove_tree(directory)
+                await self.repository.set_oversized_note(parent_id, error.message, clear_parts=True)
+                logger.info("切片停住 task=%s: %s", parent_id, error.message)
+                return
         except Exception:
             logger.exception("ffmpeg 切片失败 task=%s", parent_id)
             await self._mark_interrupted(parent_id)
