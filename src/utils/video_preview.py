@@ -41,8 +41,8 @@ def interval_seek_timestamps(interval_seconds: float, count: int, start: float =
 # 整张封面的目标宽度。格子按画面比例缩放，不裁切。
 SHEET_WIDTH = 1200
 GRID_GAP = 4
-# 一次 ffmpeg 里塞的 seek 数。再大的话，Windows 命令行会顶到 32KB。
-GRID_SEEK_BATCH = 8
+# 一次 ffmpeg 里塞的 seek 数。Windows 命令行有 32KB 限制保守取 8；Linux 上可一次抽完 5x5。
+GRID_SEEK_BATCH = 8 if sys.platform == "win32" else 25
 
 
 # VP9/AV1 和高于 1080p 的片子，解码器默认会吃满所有核，而且 -ss 会从上一张
@@ -535,7 +535,7 @@ class GridPreview:
             for index, timestamp in enumerate(batch):
                 dest = frame_directory / f"frame_{offset + index + 1:04d}.jpg"
                 outputs.append((dest, timestamp))
-                args.extend(["-threads", "1", "-ss", f"{timestamp:.3f}", "-i", str(video_path)])
+                args.extend(["-threads", "1", "-noaccurate_seek", "-ss", f"{timestamp:.3f}", "-i", str(video_path)])
             for map_index, (dest, _timestamp) in enumerate(outputs):
                 args.extend([
                     "-map", f"{map_index}:v:0",

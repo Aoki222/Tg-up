@@ -29,6 +29,24 @@ CHUNK_SIZE = 512 * 1024
 PART_ACK_TIMEOUT_SECONDS = 25.0
 # 进度回调走控制台和 SSE，不必每个 512KB 都打一次。
 PROGRESS_INTERVAL_SECONDS = 0.2
+# 每顺序读取 16MB 释放一次 Linux Page Cache，避免大视频把进程内存挤进 Swap。
+_FADVISE_RELEASE_INTERVAL = 16 * 1024 * 1024
+
+
+def _advise_file(handle: BinaryIO, offset: int, length: int, advice_name: str) -> None:
+    """在支持 posix_fadvise 的系统（Linux）上给出内核页缓存提示；Windows 等平台静默跳过。"""
+    fadvise = getattr(os, "posix_fadvise", None)
+    advice = getattr(os, advice_name, None)
+    if fadvise is None or advice is None:
+        return
+    try:
+        fd = handle.fileno()
+    except (OSError, ValueError, AttributeError):
+        return
+    try:
+        fadvise(fd, max(0, int(offset)), max(0, int(length)), advice)
+    except OSError:
+        pass
 
 
 def _parts_per_connection() -> int:
@@ -229,6 +247,8 @@ class FastTelethon:
                 file_handle = file
                 should_close = False
 
+            _advise_file(file_handle, 0, 0, "POSIX_FADV_SEQUENTIAL")
+
             total_parts = math.ceil(file_size / CHUNK_SIZE) if file_size else 1
             is_big = file_size > 10 * 1024 * 1024  # > 10MB，InputFileBig 不需要 MD5
             if is_big:
@@ -316,7 +336,7 @@ class FastTelethon:
 
         async def upload_worker(sender: MTProtoSender) -> None:
             nonlocal uploaded_bytes
-            inflight: list[tuple[int, int, Any]] = []
+            inflight: dict[asyncio.Future, tuple[int, int, float]] = {}
 
             def enqueue_send(part_idx: int, chunk_data: bytes) -> None:
                 if is_big:
@@ -332,33 +352,38 @@ class FastTelethon:
                         file_part=part_idx,
                         bytes=chunk_data,
                     )
-                inflight.append((part_idx, len(chunk_data), sender.send(request)))
+                pending = asyncio.ensure_future(sender.send(request))
+                inflight[pending] = (part_idx, len(chunk_data), time.monotonic())
 
-            async def ack_oldest() -> None:
+            async def ack_any() -> None:
                 nonlocal uploaded_bytes
-                part_idx, size, pending = inflight.pop(0)
-                try:
-                    result = await asyncio.wait_for(pending, timeout=PART_ACK_TIMEOUT_SECONDS)
-                except TimeoutError:
-                    if asyncio.isfuture(pending):
-                        _consume_future_exception(pending)
+                now = time.monotonic()
+                _, (oldest_part, _, oldest_sent_at) = min(
+                    inflight.items(), key=lambda kv: kv[1][2]
+                )
+                remaining = max(0.01, PART_ACK_TIMEOUT_SECONDS - (now - oldest_sent_at))
+                done, _ = await asyncio.wait(
+                    list(inflight.keys()),
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
                     raise ConnectionError(
-                        f"disconnect timeout: 分块 {part_idx}/{total_parts} 等待回执超过 "
+                        f"disconnect timeout: 分块 {oldest_part}/{total_parts} 等待回执超过 "
                         f"{PART_ACK_TIMEOUT_SECONDS:.0f} 秒"
                     )
-                except asyncio.CancelledError:
-                    if asyncio.isfuture(pending):
-                        _consume_future_exception(pending)
-                    raise
-                if asyncio.isfuture(pending):
-                    _consume_future_exception(pending)
-                if not result:
-                    raise RuntimeError(f"分块 {part_idx}/{total_parts} 上传失败")
-                async with lock:
-                    completed.add(part_idx)
-                    uploaded_bytes += size
-                    current = uploaded_bytes
-                await maybe_report(current)
+                latest_bytes: int | None = None
+                for fut in done:
+                    part_idx, size, _ = inflight.pop(fut)
+                    result = fut.result()
+                    if not result:
+                        raise RuntimeError(f"分块 {part_idx}/{total_parts} 上传失败")
+                    async with lock:
+                        completed.add(part_idx)
+                        uploaded_bytes += size
+                        latest_bytes = uploaded_bytes
+                if latest_bytes is not None:
+                    await maybe_report(latest_bytes)
 
             try:
                 while True:
@@ -367,22 +392,24 @@ class FastTelethon:
                         queue.task_done()
                         if item is None:
                             while inflight:
-                                await ack_oldest()
+                                await ack_any()
                             async with lock:
                                 current = uploaded_bytes
                             await maybe_report(current, force=True)
                             return
                         part_idx, chunk_data = item
                         enqueue_send(part_idx, chunk_data)
-                    await ack_oldest()
+                    await ack_any()
             finally:
-                for _, _, pending in inflight:
-                    if asyncio.isfuture(pending):
-                        _consume_future_exception(pending)
+                for pending in list(inflight.keys()):
+                    if not pending.done():
+                        pending.cancel()
+                    _consume_future_exception(pending)
 
         async def produce() -> None:
             nonlocal uploaded_bytes
             must_seek = False
+            fadvise_from = 0
             for part_index in range(total_parts):
                 if part_index in done_parts:
                     part_bytes = min(CHUNK_SIZE, max(0, file_size - part_index * CHUNK_SIZE))
@@ -395,10 +422,15 @@ class FastTelethon:
                 if must_seek:
                     await asyncio.to_thread(file_handle.seek, part_index * CHUNK_SIZE)
                     must_seek = False
+                    fadvise_from = part_index * CHUNK_SIZE
                 # 磁盘读放进线程，事件循环才能继续收应答、把下一块发出去。
                 chunk = await asyncio.to_thread(file_handle.read, CHUNK_SIZE)
                 if not chunk and file_size:
                     raise OSError("读取文件分块失败")
+                end_offset = part_index * CHUNK_SIZE + len(chunk)
+                if end_offset - fadvise_from >= _FADVISE_RELEASE_INTERVAL:
+                    _advise_file(file_handle, fadvise_from, end_offset - fadvise_from, "POSIX_FADV_DONTNEED")
+                    fadvise_from = end_offset
                 if not is_big and chunk:
                     hash_md5.update(chunk)
                 await queue.put((part_index, chunk or b""))
@@ -425,7 +457,8 @@ class FastTelethon:
                     ) from error
                 raise RuntimeError(describe_taskgroup_error(error)) from error
         finally:
-            if should_close:
+            if should_close and file_handle is not None:
+                _advise_file(file_handle, 0, 0, "POSIX_FADV_DONTNEED")
                 file_handle.close()
             if is_from_pool and sender_pool is not None:
                 await sender_pool.release(senders)
