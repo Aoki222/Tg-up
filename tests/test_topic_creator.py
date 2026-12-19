@@ -171,3 +171,73 @@ async def test_missing_session_raises_without_creating(tmp_path: Path) -> None:
     else:
         raise AssertionError("expected TopicSessionUnavailable")
     assert repo.topics == {}
+
+
+async def test_uses_user_client_to_fetch_topics_instead_of_bot(tmp_path: Path) -> None:
+    repo = FakeTopicRepo()
+    folder = tmp_path / "WonderFeetWoman"
+    folder.mkdir()
+
+    class BotOnlyClient:
+        def __init__(self):
+            self.creates = 0
+            self.fetches = 0
+
+        async def get_entity(self, _chat_id):
+            return SimpleNamespace(forum=True)
+
+        async def __call__(self, request):
+            name = type(request).__name__
+            if name == "GetForumTopicsRequest":
+                self.fetches += 1
+                raise AssertionError("bot should not call GetForumTopicsRequest")
+            if name == "CreateForumTopicRequest":
+                self.creates += 1
+                return SimpleNamespace(updates=[SimpleNamespace(message=SimpleNamespace(id=999))])
+            raise AssertionError(name)
+
+    bot_client = BotOnlyClient()
+    user_client = NamedTopicClient([(88, "wonderfeetwoman")])
+
+    async def get_user():
+        return "user_1", user_client, ""
+
+    creator = TopicCreator(lambda: bot_client, repo, get_user_client=get_user)
+    topic_id = await creator.get_or_create_topic(str(folder), "WonderFeetWoman", -100123)
+    assert topic_id == 88
+    assert bot_client.fetches == 0
+    assert bot_client.creates == 0
+    assert repo.topics[(-100123, str(folder.resolve()))] == 88
+
+
+async def test_refresh_cooldown_prevents_repeated_forum_fetches(tmp_path: Path) -> None:
+    repo = FakeTopicRepo()
+    folder_a = tmp_path / "alpha"
+    folder_b = tmp_path / "beta"
+    folder_a.mkdir()
+    folder_b.mkdir()
+
+    fetch_count = {"n": 0}
+
+    class CountingUserClient(NamedTopicClient):
+        async def __call__(self, request):
+            if type(request).__name__ == "GetForumTopicsRequest":
+                fetch_count["n"] += 1
+            return await super().__call__(request)
+
+    user_client = CountingUserClient([(10, "existing")])
+
+    async def get_user():
+        return "user_1", user_client, ""
+
+    creator = TopicCreator(
+        lambda: user_client,
+        repo,
+        get_user_client=get_user,
+        refresh_cooldown_seconds=60.0,
+    )
+    await creator.get_or_create_topic(str(folder_a), "alpha", -100123)
+    await creator.get_or_create_topic(str(folder_b), "beta", -100123)
+    assert fetch_count["n"] == 1
+    assert user_client.creates == 2
+

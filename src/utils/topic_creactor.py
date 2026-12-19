@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from telethon.errors import RPCError
+from telethon.errors import BotMethodInvalidError, RPCError
 from telethon.tl.functions.messages import CreateForumTopicRequest
 
 from ..adapters.db.topics import list_topics, replace_topics, upsert_topic
@@ -33,6 +33,9 @@ _TOPIC_COLORS = [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F]
 # 启动时入库和连接 session 同时开始。磁盘上已有 *.session 也不代表客户端已经进池。
 _CLIENT_WAIT_SECONDS = 20.0
 _CLIENT_POLL_SECONDS = 0.5
+# 同一群在冷却时间内刚用个人号全量拉取过话题时，不再重复翻页请求 Telegram。
+_REFRESH_COOLDOWN_SECONDS = 60.0
+_TOPIC_TITLE_MAX_LEN = 128
 
 
 class TopicSessionUnavailable(RuntimeError):
@@ -47,15 +50,34 @@ class TopicCreator:
         get_client: Callable,
         task_repository: TaskRepository,
         client_wait_seconds: float = _CLIENT_WAIT_SECONDS,
+        get_user_client: Callable | None = None,
+        refresh_cooldown_seconds: float = _REFRESH_COOLDOWN_SECONDS,
     ):
         # get_client 每次现取，避免绑死某个后来被卸掉的 session
         self.get_client = get_client
+        self.get_user_client = get_user_client
         self.task_repository = task_repository
         self._client_wait_seconds = client_wait_seconds
+        self._refresh_cooldown_seconds = max(0.0, float(refresh_cooldown_seconds))
         self._folder_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._locks_guard = asyncio.Lock()
+        self._refresh_locks: dict[int, asyncio.Lock] = {}
+        self._refresh_locks_guard = asyncio.Lock()
+        self._last_refresh_at: dict[int, float] = {}
         self._client_wait: asyncio.Task | None = None
         self._client_wait_guard = asyncio.Lock()
+
+    def mark_refreshed(self, chat_id: int) -> None:
+        """外部（如启动预热或 TopicAdmin）刚全量拉取过该群话题后，记录刷新时间戳。"""
+        self._last_refresh_at[int(chat_id)] = time.monotonic()
+
+    async def _refresh_lock_for(self, chat_id: int) -> asyncio.Lock:
+        async with self._refresh_locks_guard:
+            lock = self._refresh_locks.get(chat_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._refresh_locks[chat_id] = lock
+            return lock
 
     async def _lock_for(self, chat_id: int, topic_path: str) -> asyncio.Lock:
         key = (chat_id, topic_path)
@@ -85,7 +107,9 @@ class TopicCreator:
         if telegram_client is None:
             raise TopicSessionUnavailable("没有可用的 Telegram session，无法创建话题")
 
-        lock = await self._lock_for(chat_id, topic_path)
+        clean_title = _normalize_title(folder_name)
+        lock_key = f"title:{clean_title.casefold()}" if clean_title else topic_path
+        lock = await self._lock_for(chat_id, lock_key)
         try:
             async with lock:
                 existing_topic_id = await self.task_repository.get_chat_topic(chat_id, topic_path)
@@ -105,23 +129,24 @@ class TopicCreator:
                     except Exception:
                         logger.debug("检查论坛属性失败，继续尝试匹配/建话题 chat_id=%s", chat_id, exc_info=True)
 
-                matched = await self._match_existing(telegram_client, chat_id, folder_name)
+                matched = await self._match_existing(telegram_client, chat_id, clean_title or folder_name)
                 if matched is not None:
                     await self.task_repository.save_chat_topic(chat_id, matched, topic_path)
                     logger.info(
                         "复用群里同名话题 chat_id=%s topic_id=%s name=%s path=%s",
                         chat_id,
                         matched,
-                        folder_name.strip(),
+                        clean_title or folder_name.strip(),
                         topic_path,
                     )
                     return matched
 
+                create_title = clean_title or folder_name
                 try:
                     result = await telegram_client(
                         CreateForumTopicRequest(
                             peer=chat_id,
-                            title=folder_name,
+                            title=create_title,
                             icon_color=random.choice(_TOPIC_COLORS),
                         )
                     )
@@ -139,17 +164,17 @@ class TopicCreator:
                 # 正式进程里连接池已打开，顺手写入话题名单。单测没有库，不能在这里打开池。
                 if pool_is_open():
                     try:
-                        await upsert_topic("", chat_id, topic_id, folder_name)
+                        await upsert_topic("", chat_id, topic_id, create_title)
                     except Exception:
                         logger.debug("话题名单未写入 chat=%s topic=%s", chat_id, topic_id, exc_info=True)
                 logger.info("已创建群组话题 chat_id=%s topic_id=%s path=%s", chat_id, topic_id, topic_path)
                 return topic_id
         finally:
-            await self._release_lock(chat_id, topic_path)
+            await self._release_lock(chat_id, lock_key)
 
     async def _match_existing(self, client, chat_id: int, folder_name: str) -> int | None:
-        """按标题找这个群里已有的话题。本地没有就向 Telegram 拉一次。拉失败则返回 None，由调用方新建。"""
-        wanted = folder_name.strip()
+        """按标题找这个群里已有的话题：先查本地表；未命中时优先用个人号按需刷新（带冷却），不再拿 Bot 撞墙。"""
+        wanted = _normalize_title(folder_name)
         if not wanted or client is None:
             return None
         cached: list[dict] = []
@@ -163,27 +188,73 @@ class TopicCreator:
         if chosen is not None:
             _log_duplicate_titles(wanted, chat_id, cached, chosen)
             return chosen
-        try:
-            fresh = await forum_topics(client, chat_id)
-        except Exception:
-            logger.warning(
-                "读取群话题失败，将新建同名话题 chat=%s name=%s",
-                chat_id,
-                wanted,
-                exc_info=True,
-            )
-            return None
-        if not fresh:
-            return None
-        if pool_is_open():
+
+        refresh_lock = await self._refresh_lock_for(chat_id)
+        async with refresh_lock:
+            # 拿到按群刷新锁后再查一次本地表，前序并发请求可能刚拉完
+            if pool_is_open():
+                try:
+                    rechecked = await list_topics(chat_id)
+                except Exception:
+                    rechecked = []
+                chosen = _pick_same_title(wanted, rechecked)
+                if chosen is not None:
+                    _log_duplicate_titles(wanted, chat_id, rechecked, chosen)
+                    return chosen
+
+            now = time.monotonic()
+            last_at = self._last_refresh_at.get(chat_id, 0.0)
+            if last_at > 0.0 and (now - last_at) < self._refresh_cooldown_seconds:
+                return None
+
+            account_name = ""
+            fetch_client = client
+            if self.get_user_client is not None:
+                try:
+                    account_name, user_client, reason = await self.get_user_client()
+                except Exception:
+                    logger.debug("获取个人号客户端失败 chat=%s", chat_id, exc_info=True)
+                    return None
+                if user_client is None:
+                    logger.info(
+                        "个人号未在线，跳过远程拉取群话题 chat=%s name=%s (%s)",
+                        chat_id,
+                        wanted,
+                        reason or "无可用个人号",
+                    )
+                    return None
+                fetch_client = user_client
+
             try:
-                await replace_topics("", chat_id, fresh)
+                fresh = await forum_topics(fetch_client, chat_id)
+            except BotMethodInvalidError:
+                logger.info(
+                    "当前账号为 Bot，无法调用 GetForumTopicsRequest，跳过远程匹配 chat=%s name=%s",
+                    chat_id,
+                    wanted,
+                )
+                return None
             except Exception:
-                logger.debug("话题名单未刷新 chat=%s", chat_id, exc_info=True)
-        chosen = _pick_same_title(wanted, fresh)
-        if chosen is not None:
-            _log_duplicate_titles(wanted, chat_id, fresh, chosen)
-        return chosen
+                logger.warning(
+                    "读取群话题失败，将新建同名话题 chat=%s name=%s",
+                    chat_id,
+                    wanted,
+                    exc_info=True,
+                )
+                return None
+
+            self._last_refresh_at[chat_id] = time.monotonic()
+            if not fresh:
+                return None
+            if pool_is_open():
+                try:
+                    await replace_topics(account_name or "", chat_id, fresh)
+                except Exception:
+                    logger.debug("话题名单未刷新 chat=%s", chat_id, exc_info=True)
+            chosen = _pick_same_title(wanted, fresh)
+            if chosen is not None:
+                _log_duplicate_titles(wanted, chat_id, fresh, chosen)
+            return chosen
 
     async def _await_client(self):
         """同一轮等待只轮询一次。多个目录同时建话题时共用这次结果。"""
@@ -209,22 +280,39 @@ class TopicCreator:
                 announced = True
             await asyncio.sleep(min(_CLIENT_POLL_SECONDS, remaining))
 
+def _normalize_title(raw: str) -> str:
+    return str(raw or "").strip()[:_TOPIC_TITLE_MAX_LEN]
+
+
 def _pick_same_title(wanted: str, topics: list[dict]) -> int | None:
-    matches = sorted(
+    target = _normalize_title(wanted)
+    if not target:
+        return None
+    exact = sorted(
         int(item["topic_id"])
         for item in topics
-        if str(item.get("title") or "").strip() == wanted and int(item.get("topic_id") or 0) > 0
+        if _normalize_title(item.get("title") or "") == target and int(item.get("topic_id") or 0) > 0
     )
-    if not matches:
+    if exact:
+        return exact[0]
+    folded = target.casefold()
+    ci_matches = sorted(
+        int(item["topic_id"])
+        for item in topics
+        if _normalize_title(item.get("title") or "").casefold() == folded
+        and int(item.get("topic_id") or 0) > 0
+    )
+    if not ci_matches:
         return None
-    return matches[0]
+    return ci_matches[0]
 
 
 def _log_duplicate_titles(wanted: str, chat_id: int, topics: list[dict], chosen: int) -> None:
+    folded = _normalize_title(wanted).casefold()
     matches = [
         int(item["topic_id"])
         for item in topics
-        if str(item.get("title") or "").strip() == wanted
+        if _normalize_title(item.get("title") or "").casefold() == folded
     ]
     if len(matches) <= 1:
         return

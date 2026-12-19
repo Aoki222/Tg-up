@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from ...database.connection import get_db
 
 
@@ -68,6 +70,16 @@ async def replace_topics(account_name: str, chat_id: int, topics: list[dict]) ->
                 for item in topics
             ],
         )
+        # 群里已经消失的话题，同步清掉 chat_topic 里的失效路径映射，避免后续往已删话题发消息
+        await database.execute(
+            """DELETE FROM chat_topic
+               WHERE chat_id = ?
+                 AND topic_id IN (
+                     SELECT topic_id FROM telegram_topics
+                     WHERE chat_id = ? AND is_active = 0
+                 )""",
+            (chat_id, chat_id),
+        )
         await database.commit()
 
 
@@ -88,14 +100,28 @@ async def upsert_topic(account_name: str, chat_id: int, topic_id: int, title: st
 
 
 async def deactivate_topic(chat_id: int, topic_id: int) -> None:
+    await deactivate_topics(chat_id, [topic_id])
+
+
+async def deactivate_topics(chat_id: int, topic_ids: Sequence[int]) -> int:
+    """批量下线已删除的话题，并同步清理 chat_topic 映射。返回实际命中的活跃话题数。"""
+    clean_ids = sorted({int(item) for item in topic_ids if int(item) > 0})
+    if not clean_ids:
+        return 0
+    deactivated = 0
     async with get_db() as database:
-        await database.execute(
-            """UPDATE telegram_topics SET is_active = 0, updated_at = CURRENT_TIMESTAMP
-               WHERE chat_id = ? AND topic_id = ?""",
-            (chat_id, topic_id),
-        )
-        await database.execute(
-            "DELETE FROM chat_topic WHERE chat_id = ? AND topic_id = ?",
-            (chat_id, topic_id),
-        )
+        for offset in range(0, len(clean_ids), 400):
+            chunk = clean_ids[offset : offset + 400]
+            placeholders = ",".join("?" * len(chunk))
+            cursor = await database.execute(
+                f"""UPDATE telegram_topics SET is_active = 0, updated_at = CURRENT_TIMESTAMP
+                    WHERE chat_id = ? AND is_active = 1 AND topic_id IN ({placeholders})""",
+                (chat_id, *chunk),
+            )
+            deactivated += max(0, cursor.rowcount)
+            await database.execute(
+                f"DELETE FROM chat_topic WHERE chat_id = ? AND topic_id IN ({placeholders})",
+                (chat_id, *chunk),
+            )
         await database.commit()
+    return deactivated

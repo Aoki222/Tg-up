@@ -46,6 +46,7 @@ def _session_kind(session_dir, name: str) -> str:
 from ..adapters.sessions import SessionPool
 from ..adapters.telegram.chats import resolve_chat_title
 from ..adapters.telegram.topic_admin import TopicAdmin
+from ..adapters.telegram.topic_sync import attach_topic_event_handlers, sync_configured_chat_topics
 from ..adapters.task_store import TaskRepository
 from ..adapters.telegram_transport import FAST_UPLOAD_WORKERS, TelegramTransport
 from ..api.app import create_api
@@ -173,8 +174,14 @@ class UploaderApplication:
         self._scheduler = scheduler
         after_upload = ConfigurableAfterUpload(settings_hub)
         self._after_upload = after_upload
-        # 自动按文件夹建话题：谁先连上就用谁。管理员机器人也可以建。
-        topic_creator = TopicCreator(session_pool.any_client, repository)
+        # 自动按文件夹建话题：查群话题优先走个人号，建话题谁先连上就用谁。
+        topic_creator = TopicCreator(
+            session_pool.any_client,
+            repository,
+            get_user_client=self._user_client,
+        )
+        self._topic_creator = topic_creator
+        self._topic_prewarmed_accounts: set[str] = set()
         file_queue: asyncio.Queue[Path | None] = asyncio.Queue(maxsize=200)
         slicer = SliceService(repository, settings_hub, scheduler, after_upload, PROJECT_DIR)
         self._slicer = slicer
@@ -791,6 +798,20 @@ class UploaderApplication:
             await self._channel_cache.attach_client(name, client)
         except Exception:
             logger.exception("注册 Telegram 群组事件失败: %s", name)
+        try:
+            attach_topic_event_handlers(client, name)
+        except Exception:
+            logger.exception("注册 Telegram 实时话题同步失败: %s", name)
+        if name not in self._topic_prewarmed_accounts:
+            self._topic_prewarmed_accounts.add(name)
+            asyncio.create_task(
+                sync_configured_chat_topics(
+                    name,
+                    client,
+                    settings_hub,
+                    topic_creator=getattr(self, "_topic_creator", None),
+                )
+            )
         if self._user_accounts.uploads(name):
             if name not in scheduler.worker_map:
                 await self._register_worker(
