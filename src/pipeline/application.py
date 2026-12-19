@@ -61,6 +61,7 @@ from ..domain.task import task_from_row
 from ..logger import get_logger
 from ..utils.sender_pool import SenderPool
 from ..utils.topic_creactor import TopicCreator
+from ..utils.video_preview import set_upload_busy_checker
 from .discover import FolderWatcher, iter_existing_files, iter_existing_files_many
 from .schedule.duty import idle_duty_public
 from .ingest import FileIngestor, PreviewJob, PreviewPool
@@ -172,6 +173,9 @@ class UploaderApplication:
         scheduler = UploadScheduler(repository, settings_hub)
         self._session_pool = session_pool
         self._scheduler = scheduler
+        set_upload_busy_checker(
+            lambda: sum(len(w._inflight) for w in scheduler.worker_map.values()) >= 2
+        )
         after_upload = ConfigurableAfterUpload(settings_hub)
         self._after_upload = after_upload
         # 自动按文件夹建话题：查群话题优先走个人号，建话题谁先连上就用谁。

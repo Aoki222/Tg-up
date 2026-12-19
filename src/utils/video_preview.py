@@ -7,10 +7,12 @@ PIL 拼图仍是 CPU 阻塞，丢 to_thread。
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import json
 import os
 import sys
 import tempfile
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,11 +41,45 @@ def interval_seek_timestamps(interval_seconds: float, count: int, start: float =
 
 
 # 整张封面的目标宽度。格子按画面比例缩放，不裁切。
-SHEET_WIDTH = 1200
+SHEET_WIDTH = max(640, int(os.getenv("TGUP_PREVIEW_SHEET_WIDTH", "1024") or "1024"))
 GRID_GAP = 4
-# 单次 ffmpeg 批处理帧数；拆成小批再并发跑多进程，既绕开 Windows 命令行限制，又能利用多核把 4GB 大视频抽帧提速 4 倍以上。
+# 单次 ffmpeg 批处理帧数；拆成小批再并发跑多进程，既绕开 Windows 命令行限制，又能利用多核提速。
 GRID_SEEK_BATCH = 5
 GRID_PARALLEL_WORKERS = max(1, int(os.getenv("TGUP_PREVIEW_FFMPEG_WORKERS", "3") or "3"))
+# 轻量化抽帧画质参数（q:v 范围 2~31，越大越轻；默认 8 兼顾清晰度与 CPU/体积）。
+_PREVIEW_FFMPEG_Q = str(max(2, min(31, int(os.getenv("TGUP_PREVIEW_FFMPEG_Q", "8") or "8"))))
+# 重片子（4K/AV1/VP9）自动降密度上限：超过 9 张自动降为 3x3，避免无 AVX2 老 CPU 被软解打爆。
+_HEAVY_GRID_MAX_FRAMES = max(1, int(os.getenv("TGUP_HEAVY_GRID_MAX_FRAMES", "9") or "9"))
+
+# 重片子全局独立 Semaphore(1)（按事件循环隔离，避免测试多 loop 冲突）
+_HEAVY_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_UPLOAD_BUSY_CHECKER: Callable[[], bool] | None = None
+
+
+def set_upload_busy_checker(checker: Callable[[], bool] | None) -> None:
+    """注入上传忙碌检测回调：上传高峰期自动降低抽帧并行度，优先把 CPU 留给发包。"""
+    global _UPLOAD_BUSY_CHECKER
+    _UPLOAD_BUSY_CHECKER = checker
+
+
+def _is_upload_busy() -> bool:
+    if _UPLOAD_BUSY_CHECKER is None:
+        return False
+    try:
+        return bool(_UPLOAD_BUSY_CHECKER())
+    except Exception:
+        return False
+
+
+def _heavy_preview_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _HEAVY_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _HEAVY_SEMS[loop] = sem
+    return sem
 
 
 # VP9/AV1 和高于 1080p 的片子，解码器默认会吃满所有核，而且 -ss 会从上一张
@@ -484,7 +520,7 @@ class GridPreview:
                 "-an", "-sn", "-dn",
                 "-frames:v", "1",
                 "-vf", scale,
-                "-q:v", "4",
+                "-q:v", _PREVIEW_FFMPEG_Q,
                 str(dest),
             ]
             try:
@@ -509,7 +545,7 @@ class GridPreview:
         """一次只跑一个 ffmpeg，只解 seek 落到的那张关键帧。"""
         frame_directory.mkdir(parents=True, exist_ok=True)
         found: list[tuple[Path, float]] = []
-        scale = f"scale={cell_w}:{cell_h}:flags=bilinear"
+        scale = f"scale={cell_w}:{cell_h}:flags=fast_bilinear"
         for index, timestamp in enumerate(timestamps, start=1):
             dest = frame_directory / f"frame_{index:04d}.jpg"
             if await self._grab_frame(video_path, timestamp, dest, scale, keyframe_only=True):
@@ -533,7 +569,7 @@ class GridPreview:
                 video_path, frame_directory, timestamps, cell_w, cell_h
             )
         frame_directory.mkdir(parents=True, exist_ok=True)
-        scale = f"scale={cell_w}:{cell_h}:flags=bilinear"
+        scale = f"scale={cell_w}:{cell_h}:flags=fast_bilinear"
         batches: list[list[tuple[Path, float]]] = []
         for offset in range(0, len(timestamps), GRID_SEEK_BATCH):
             batch = timestamps[offset:offset + GRID_SEEK_BATCH]
@@ -542,7 +578,9 @@ class GridPreview:
                 for index, timestamp in enumerate(batch)
             ])
 
-        sem = asyncio.Semaphore(GRID_PARALLEL_WORKERS)
+        # 上传高峰期自动降为 1 路 ffmpeg，把 CPU 优先留给 FastTelethon
+        effective_workers = 1 if _is_upload_busy() else GRID_PARALLEL_WORKERS
+        sem = asyncio.Semaphore(effective_workers)
 
         async def _run_batch(outputs: list[tuple[Path, float]]) -> list[tuple[Path, float]]:
             args = ["-hide_banner", "-loglevel", "error"]
@@ -560,7 +598,7 @@ class GridPreview:
                     "-an", "-sn", "-dn",
                     "-frames:v", "1",
                     "-vf", scale,
-                    "-q:v", "4",
+                    "-q:v", _PREVIEW_FFMPEG_Q,
                     str(dest),
                 ])
             async with sem:
@@ -718,35 +756,56 @@ class GridPreview:
         self, video_path: Path, output_path: Path, *, task_id: int | None = None
     ) -> Path:
         probe = await self.probe_video(video_path)
-        timestamps = self._timestamps_for(probe)
-        cell_w, cell_h = cell_pixel_size(
-            SHEET_WIDTH, self.columns, probe.display_width, probe.display_height
-        )
         heavy = preview_decode_is_heavy(probe)
-        logger.info(
-            "网格抽帧：%s %s 张 %sx%s %s %s",
-            video_path.name, len(timestamps), cell_w, cell_h,
-            probe.codec or "unknown",
-            "关键帧" if heavy else "批量",
+        orig_cols, orig_rows, orig_layout = (
+            self.columns,
+            self.rows,
+            self.grid_layout,
         )
-        with tempfile.TemporaryDirectory(prefix="content_frames_") as temp_directory:
-            frames = await self._extract_scaled_frames(
-                video_path, Path(temp_directory), timestamps, cell_w, cell_h, heavy
+        # 4K / AV1 / VP9 重片子自动降密度到 3x3，避免无 AVX2 CPU 被软解打爆
+        if heavy and self.frame_count > _HEAVY_GRID_MAX_FRAMES:
+            self.columns = 3
+            self.rows = 3
+            self.grid_layout = "3x3"
+        try:
+            timestamps = self._timestamps_for(probe)
+            cell_w, cell_h = cell_pixel_size(
+                SHEET_WIDTH, self.columns, probe.display_width, probe.display_height
             )
-            metadata = self._metadata_lines(video_path, probe) if self.show_metadata else None
-            stamps = [item[1] for item in frames] if self.show_timestamp else None
-            await asyncio.to_thread(
-                self.merge_frames_to_grid,
-                [item[0] for item in frames],
-                output_path,
-                stamps,
-                metadata,
-                (cell_w, cell_h),
+            logger.info(
+                "网格抽帧：%s %s 张 %sx%s %s %s",
+                video_path.name, len(timestamps), cell_w, cell_h,
+                probe.codec or "unknown",
+                "关键帧" if heavy else "批量",
             )
-            if frames:
-                await self._write_thumb_from_frame(video_path, frames[0][0], task_id=task_id)
-        logger.info("网格封面完成：%s (%s) -> %s", video_path.name, self.grid_layout, output_path)
-        return output_path
+            with tempfile.TemporaryDirectory(prefix="content_frames_") as temp_directory:
+                if heavy:
+                    async with _heavy_preview_semaphore():
+                        frames = await self._extract_scaled_frames(
+                            video_path, Path(temp_directory), timestamps, cell_w, cell_h, heavy
+                        )
+                else:
+                    frames = await self._extract_scaled_frames(
+                        video_path, Path(temp_directory), timestamps, cell_w, cell_h, heavy
+                    )
+                metadata = self._metadata_lines(video_path, probe) if self.show_metadata else None
+                stamps = [item[1] for item in frames] if self.show_timestamp else None
+                await asyncio.to_thread(
+                    self.merge_frames_to_grid,
+                    [item[0] for item in frames],
+                    output_path,
+                    stamps,
+                    metadata,
+                    (cell_w, cell_h),
+                )
+                if frames:
+                    await self._write_thumb_from_frame(video_path, frames[0][0], task_id=task_id)
+            logger.info("网格封面完成：%s (%s) -> %s", video_path.name, self.grid_layout, output_path)
+            return output_path
+        finally:
+            self.columns = orig_cols
+            self.rows = orig_rows
+            self.grid_layout = orig_layout
 
     async def build_content_page_async(
         self,

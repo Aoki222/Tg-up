@@ -21,6 +21,7 @@ from ...domain import limits
 from ...domain.caption import build_ingest_caption, find_nearest_route, resolve_preview
 from ...domain.route_topic import resolve_topic
 from ...domain.settings_hub import SettingsHub
+from ...domain.slices import is_sliceable_video
 from ...domain.task import AfterSuccess, TaskStatus
 from ...domain.upload_settings import PreviewMode
 from ...logger import get_logger
@@ -512,7 +513,16 @@ class FileIngestor:
                 return existing
             platform = decision.platform or "telegram"
             oversized = limits.telegram_bot_blocked(file_size, platform)
-            if need_preview:
+            # 开启自动切片时，>2GB 父视频不会直接上传，跳过父视频封面抽帧，只给切出来的子分段生成封面。
+            skip_parent_preview = (
+                oversized
+                and bool(getattr(settings, "auto_slice", False))
+                and is_sliceable_video(file_path)
+            )
+            eff_need_single = False if skip_parent_preview else decision.need_single
+            eff_need_content = False if skip_parent_preview else decision.need_content
+            eff_need_preview = eff_need_single or eff_need_content
+            if eff_need_preview:
                 status = TaskStatus.PREPARING
             elif oversized:
                 status = TaskStatus.OVERSIZED
@@ -523,8 +533,8 @@ class FileIngestor:
                 file_name=file_name,
                 file_size=file_size,
                 folder_name=folder_name,
-                single_page=decision.need_single,
-                content_page=decision.need_content,
+                single_page=eff_need_single,
+                content_page=eff_need_content,
                 chat_id=decision.chat_id if platform == "telegram" else 0,
                 topic_id=topic_id,
                 platform=platform,
@@ -533,14 +543,15 @@ class FileIngestor:
                 max_retries=policy.max_retries,
                 caption=caption,
                 after_success=policy.after_success.value,
-                error_msg=limits.OVERSIZED_REASON if oversized and not need_preview else None,
+                error_msg=limits.OVERSIZED_REASON if oversized and not eff_need_preview else None,
                 source_mtime=source_mtime,
             )
             self.settings_hub.remember_policy(task_id, policy)
 
         if oversized:
             logger.info(
-                "已入库（超过 2GB，不自动分配） task=%s size=%s: %s",
+                "已入库（超过 2GB，不自动分配%s） task=%s size=%s: %s",
+                "，跳过父视频封面直接切片" if skip_parent_preview else "",
                 task_id,
                 file_size,
                 file_path,
@@ -548,11 +559,11 @@ class FileIngestor:
         else:
             logger.info("已入库 task=%s: %s", task_id, file_path)
 
-        if oversized and not need_preview:
+        if oversized and not eff_need_preview:
             await self._offer_slice(task_id)
             return task_id
 
-        if not need_preview:
+        if not eff_need_preview:
             self.rescheduler.request_reschedule()
             return task_id
 
@@ -567,8 +578,8 @@ class FileIngestor:
             PreviewJob(
                 task_id=task_id,
                 file_path=file_path,
-                need_single=decision.need_single,
-                need_content=decision.need_content,
+                need_single=eff_need_single,
+                need_content=eff_need_content,
             )
         )
         return task_id
