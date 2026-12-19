@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,17 @@ from ...utils.video_preview import FirstFramePreview, GridPreview, NoVideoStream
 
 logger = get_logger(__name__)
 
-PREVIEW_CONCURRENCY = 1
+def _default_preview_concurrency() -> int:
+    raw = os.getenv("TGUP_PREVIEW_CONCURRENCY", "").strip()
+    if not raw:
+        return 2
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 2
+
+
+PREVIEW_CONCURRENCY = _default_preview_concurrency()
 
 
 @dataclass(frozen=True)

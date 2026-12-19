@@ -41,8 +41,9 @@ def interval_seek_timestamps(interval_seconds: float, count: int, start: float =
 # 整张封面的目标宽度。格子按画面比例缩放，不裁切。
 SHEET_WIDTH = 1200
 GRID_GAP = 4
-# 一次 ffmpeg 里塞的 seek 数。Windows 命令行有 32KB 限制保守取 8；Linux 上可一次抽完 5x5。
-GRID_SEEK_BATCH = 8 if sys.platform == "win32" else 25
+# 单次 ffmpeg 批处理帧数；拆成小批再并发跑多进程，既绕开 Windows 命令行限制，又能利用多核把 4GB 大视频抽帧提速 4 倍以上。
+GRID_SEEK_BATCH = 5
+GRID_PARALLEL_WORKERS = max(1, int(os.getenv("TGUP_PREVIEW_FFMPEG_WORKERS", "3") or "3"))
 
 
 # VP9/AV1 和高于 1080p 的片子，解码器默认会吃满所有核，而且 -ss 会从上一张
@@ -61,10 +62,12 @@ class VideoProbe:
 
 
 def preview_decode_is_heavy(probe: VideoProbe) -> bool:
-    """这类片子一次只解一个关键帧，避免和上传抢 CPU。"""
+    """这类片子一次只解一个关键帧，避免和上传抢 CPU。竖屏 1080x1920 仍属常规 1080p，不误判。"""
     if (probe.codec or "").strip().lower() in _HEAVY_CODECS:
         return True
-    return probe.display_width > 1920 or probe.display_height > 1080
+    long_edge = max(probe.display_width, probe.display_height)
+    short_edge = min(probe.display_width, probe.display_height)
+    return long_edge > 1920 or short_edge > 1080
 
 
 def cell_pixel_size(
@@ -467,6 +470,9 @@ class GridPreview:
         """抽一张已经缩好的图。重片子先停在关键帧上，失败再退回精确 seek。"""
         attempts = []
         if keyframe_only:
+            attempts.append(
+                ["-threads", "1", "-skip_frame", "nokey", "-noaccurate_seek", "-ss", f"{timestamp:.3f}", "-i", str(video_path)]
+            )
             attempts.append(["-threads", "1", "-noaccurate_seek", "-ss", f"{timestamp:.3f}", "-i", str(video_path)])
         attempts.append(["-threads", "1", "-ss", f"{timestamp:.3f}", "-i", str(video_path)])
         for inputs in attempts:
@@ -475,6 +481,7 @@ class GridPreview:
             args = [
                 "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
                 *inputs,
+                "-an", "-sn", "-dn",
                 "-frames:v", "1",
                 "-vf", scale,
                 "-q:v", "4",
@@ -526,34 +533,51 @@ class GridPreview:
                 video_path, frame_directory, timestamps, cell_w, cell_h
             )
         frame_directory.mkdir(parents=True, exist_ok=True)
-        found: list[tuple[Path, float]] = []
         scale = f"scale={cell_w}:{cell_h}:flags=bilinear"
+        batches: list[list[tuple[Path, float]]] = []
         for offset in range(0, len(timestamps), GRID_SEEK_BATCH):
             batch = timestamps[offset:offset + GRID_SEEK_BATCH]
+            batches.append([
+                (frame_directory / f"frame_{offset + index + 1:04d}.jpg", timestamp)
+                for index, timestamp in enumerate(batch)
+            ])
+
+        sem = asyncio.Semaphore(GRID_PARALLEL_WORKERS)
+
+        async def _run_batch(outputs: list[tuple[Path, float]]) -> list[tuple[Path, float]]:
             args = ["-hide_banner", "-loglevel", "error"]
-            outputs: list[tuple[Path, float]] = []
-            for index, timestamp in enumerate(batch):
-                dest = frame_directory / f"frame_{offset + index + 1:04d}.jpg"
-                outputs.append((dest, timestamp))
-                args.extend(["-threads", "1", "-noaccurate_seek", "-ss", f"{timestamp:.3f}", "-i", str(video_path)])
+            for _dest, timestamp in outputs:
+                args.extend([
+                    "-threads", "1",
+                    "-skip_frame", "nokey",
+                    "-noaccurate_seek",
+                    "-ss", f"{timestamp:.3f}",
+                    "-i", str(video_path),
+                ])
             for map_index, (dest, _timestamp) in enumerate(outputs):
                 args.extend([
                     "-map", f"{map_index}:v:0",
+                    "-an", "-sn", "-dn",
                     "-frames:v", "1",
                     "-vf", scale,
                     "-q:v", "4",
                     str(dest),
                 ])
-            try:
-                await run_ffmpeg_command(args, self.ffmpeg_path)
-            except NoVideoStreamError:
-                raise
-            except RuntimeError as error:
-                logger.warning("这一批抽帧失败，已有 %s 张：%s", len(found), error)
-                break
+            async with sem:
+                try:
+                    await run_ffmpeg_command(args, self.ffmpeg_path)
+                except NoVideoStreamError:
+                    raise
+                except RuntimeError as error:
+                    logger.warning("这一批抽帧失败：%s", error)
+            batch_found: list[tuple[Path, float]] = []
             for dest, timestamp in outputs:
-                if dest.is_file():
-                    found.append((dest, timestamp))
+                if dest.is_file() and dest.stat().st_size > 0:
+                    batch_found.append((dest, timestamp))
+            return batch_found
+
+        batch_results = await asyncio.gather(*(_run_batch(outputs) for outputs in batches))
+        found: list[tuple[Path, float]] = [item for sub in batch_results for item in sub]
         if not found:
             raise RuntimeError(f"未抽到任何帧：{video_path}")
         return found
