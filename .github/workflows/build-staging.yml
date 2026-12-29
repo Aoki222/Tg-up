@@ -29,6 +29,20 @@ jobs:
   test:
     name: Run Unit Tests & Build Check
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tg_up_test
+          POSTGRES_PASSWORD: tg_up_test_password
+          POSTGRES_DB: tg_up_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tg_up_test -d tg_up_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,6 +59,9 @@ jobs:
         run: uv run python -m compileall -q src
 
       - name: Run Pytest
+        env:
+          TEST_PG_DSN: postgresql://tg_up_test:tg_up_test_password@127.0.0.1:5432/tg_up_test
+          DATABASE_URL: postgresql://tg_up_test:tg_up_test_password@127.0.0.1:5432/tg_up_test
         run: uv run pytest -q
 
       - name: Set up pnpm
