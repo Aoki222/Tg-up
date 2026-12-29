@@ -61,7 +61,121 @@ def _parts_per_connection() -> int:
     return max(1, value)
 
 
+def _inline_flood_max_seconds() -> float:
+    raw = os.getenv("TGUP_INLINE_FLOOD_MAX_SECONDS", "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 15.0
+
+
 PARTS_PER_CONNECTION = _parts_per_connection()
+INLINE_FLOOD_WAIT_MAX_SECONDS = _inline_flood_max_seconds()
+INLINE_FLOOD_MAX_EVENTS = 20
+_FLOOD_BACKOFF_BUFFER_SECONDS = 0.5
+_FLOOD_ADJUST_DEBOUNCE_SECONDS = 3.0
+_INITIAL_SAFE_PART_INTERVAL = 0.032  # 首次触发短 FloodWait 后约 31 片/s ≈ 15.5 MB/s
+_MAX_PART_INTERVAL = 0.25            # 下限约 4 片/s ≈ 2 MB/s
+_MIN_PART_INTERVAL_CLEAR = 0.015     # 恢复到 <15ms/片时解除节流回归满速
+
+
+class _AccountUploadPacer:
+    """单账号维度的 AIMD 自适应平滑发包器 + 共享 FloodWait 退避屏障。"""
+
+    def __init__(self) -> None:
+        self.depth: int = PARTS_PER_CONNECTION
+        self.part_interval: float = 0.0
+        self.flood_until: float = 0.0
+        self.next_send_at: float = 0.0
+        self._last_adjust_at: float = 0.0
+        self._slot_lock: asyncio.Lock | None = None
+        self._slot_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._slot_lock is None or self._slot_lock_loop is not loop:
+            self._slot_lock = asyncio.Lock()
+            self._slot_lock_loop = loop
+        return self._slot_lock
+
+    def current_depth(self) -> int:
+        return max(1, min(PARTS_PER_CONNECTION, self.depth))
+
+    def on_short_flood(self, wait_seconds: float) -> tuple[float, int, float]:
+        """收到短 FloodWait 时推进共享退避屏障，并按防抖窗口温和降速。"""
+        now = time.monotonic()
+        target_until = now + max(0.0, float(wait_seconds)) + _FLOOD_BACKOFF_BUFFER_SECONDS
+        if target_until > self.flood_until:
+            self.flood_until = target_until
+        if self.flood_until > self.next_send_at:
+            self.next_send_at = self.flood_until
+
+        # 同一波并发在飞连接可能同时返回 FloodWait，3 秒防抖避免连降多档
+        if (now - self._last_adjust_at) >= _FLOOD_ADJUST_DEBOUNCE_SECONDS:
+            self._last_adjust_at = now
+            if self.depth > 1:
+                self.depth = max(1, self.depth - 1)
+            if self.part_interval <= 0.0:
+                self.part_interval = _INITIAL_SAFE_PART_INTERVAL
+            else:
+                self.part_interval = min(_MAX_PART_INTERVAL, self.part_interval * 1.25)
+
+        return max(0.0, self.flood_until - now), self.depth, self.part_interval
+
+    def on_file_success(self, *, total_parts: int, had_flood: bool) -> None:
+        """大文件全程 0 限流完成时，温和放宽速率并恢复并发深度（AIMD 加性增）。"""
+        if had_flood or total_parts < 10:
+            return
+        if self.part_interval > 0.0:
+            next_interval = self.part_interval * 0.90
+            self.part_interval = 0.0 if next_interval < _MIN_PART_INTERVAL_CLEAR else next_interval
+        if self.depth < PARTS_PER_CONNECTION:
+            self.depth += 1
+
+    async def acquire_send_slot(self) -> None:
+        """所有上传连接发片前经过此处：先过共享退避屏障，再按平滑节拍领发片时间片。"""
+        while True:
+            now = time.monotonic()
+            wait_flood = self.flood_until - now
+            if wait_flood > 0:
+                await asyncio.sleep(wait_flood)
+                continue
+
+            interval = self.part_interval
+            if interval <= 0.0:
+                return
+
+            async with self._lock():
+                now = time.monotonic()
+                if self.flood_until > now:
+                    continue
+                slot = max(now, self.next_send_at)
+                self.next_send_at = slot + interval
+            delay = slot - now
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return
+
+
+_ACCOUNT_PACERS: dict[str, _AccountUploadPacer] = {}
+
+
+def _get_account_pacer(client: Any) -> _AccountUploadPacer:
+    session = getattr(client, "session", None)
+    filename = getattr(session, "filename", None)
+    key = str(filename) if filename else f"client:{id(client)}"
+    pacer = _ACCOUNT_PACERS.get(key)
+    if pacer is None:
+        pacer = _AccountUploadPacer()
+        _ACCOUNT_PACERS[key] = pacer
+    return pacer
+
+
+def reset_account_pacers() -> None:
+    """重置所有账号的上传平滑限速状态（供单测调用）。"""
+    _ACCOUNT_PACERS.clear()
 
 
 def active_crypto_backend() -> str:
@@ -288,14 +402,16 @@ class FastTelethon:
                         logger.debug("关闭额外上传连接失败", exc_info=True)
             raise
 
+        pacer = _get_account_pacer(client)
         worker_count = len(senders)
         logger.info(
-            "FastTelethon 分块上传 name=%s size=%s parts=%s connections=%s depth=%s crypto=%s (pool=%s)",
+            "FastTelethon 分块上传 name=%s size=%s parts=%s connections=%s depth=%s interval=%.0fms crypto=%s (pool=%s)",
             file_name,
             file_size,
             total_parts,
             worker_count,
-            PARTS_PER_CONNECTION,
+            pacer.current_depth(),
+            pacer.part_interval * 1000.0,
             active_crypto_backend(),
             is_from_pool,
         )
@@ -303,6 +419,7 @@ class FastTelethon:
             maxsize=worker_count * PARTS_PER_CONNECTION
         )
         uploaded_bytes = 0
+        file_flood_events = 0
         lock = asyncio.Lock()
         last_report_at = 0.0
         last_reported = -1
@@ -335,8 +452,10 @@ class FastTelethon:
             await report_progress(current)
 
         async def upload_worker(sender: MTProtoSender) -> None:
-            nonlocal uploaded_bytes
-            inflight: dict[asyncio.Future, tuple[int, int, float]] = {}
+            nonlocal uploaded_bytes, file_flood_events
+            inflight: dict[asyncio.Future, tuple[int, bytes, float]] = {}
+            retry_parts: list[tuple[int, bytes]] = []
+            queue_exhausted = False
 
             def enqueue_send(part_idx: int, chunk_data: bytes) -> None:
                 if is_big:
@@ -353,10 +472,10 @@ class FastTelethon:
                         bytes=chunk_data,
                     )
                 pending = asyncio.ensure_future(sender.send(request))
-                inflight[pending] = (part_idx, len(chunk_data), time.monotonic())
+                inflight[pending] = (part_idx, chunk_data, time.monotonic())
 
             async def ack_any() -> None:
-                nonlocal uploaded_bytes
+                nonlocal uploaded_bytes, file_flood_events
                 now = time.monotonic()
                 _, (oldest_part, _, oldest_sent_at) = min(
                     inflight.items(), key=lambda kv: kv[1][2]
@@ -374,32 +493,67 @@ class FastTelethon:
                     )
                 latest_bytes: int | None = None
                 for fut in done:
-                    part_idx, size, _ = inflight.pop(fut)
-                    result = fut.result()
+                    part_idx, chunk_data, _ = inflight.pop(fut)
+                    try:
+                        result = fut.result()
+                    except FloodWaitError as fw:
+                        wait_s = max(0.0, float(getattr(fw, "seconds", 1)))
+                        if wait_s <= INLINE_FLOOD_WAIT_MAX_SECONDS:
+                            async with lock:
+                                file_flood_events += 1
+                                events_so_far = file_flood_events
+                            if events_so_far <= INLINE_FLOOD_MAX_EVENTS:
+                                actual_wait, new_depth, new_interval = pacer.on_short_flood(wait_s)
+                                logger.info(
+                                    "分块 %s/%s 遇短时 FloodWait %.1fs，共享退避 %.1fs 后原地重发 "
+                                    "(depth=%s interval=%.0fms count=%s/%s)",
+                                    part_idx,
+                                    total_parts,
+                                    wait_s,
+                                    actual_wait,
+                                    new_depth,
+                                    new_interval * 1000.0,
+                                    events_so_far,
+                                    INLINE_FLOOD_MAX_EVENTS,
+                                )
+                                retry_parts.append((part_idx, chunk_data))
+                                continue
+                        raise
                     if not result:
                         raise RuntimeError(f"分块 {part_idx}/{total_parts} 上传失败")
                     async with lock:
                         completed.add(part_idx)
-                        uploaded_bytes += size
+                        uploaded_bytes += len(chunk_data)
                         latest_bytes = uploaded_bytes
                 if latest_bytes is not None:
                     await maybe_report(latest_bytes)
 
             try:
                 while True:
-                    while len(inflight) < PARTS_PER_CONNECTION:
-                        item = await queue.get()
-                        queue.task_done()
-                        if item is None:
-                            while inflight:
-                                await ack_any()
-                            async with lock:
-                                current = uploaded_bytes
-                            await maybe_report(current, force=True)
-                            return
-                        part_idx, chunk_data = item
+                    while len(inflight) < pacer.current_depth() and (
+                        retry_parts or not queue_exhausted
+                    ):
+                        if retry_parts:
+                            part_idx, chunk_data = retry_parts.pop(0)
+                        else:
+                            item = await queue.get()
+                            queue.task_done()
+                            if item is None:
+                                queue_exhausted = True
+                                break
+                            part_idx, chunk_data = item
+                        await pacer.acquire_send_slot()
                         enqueue_send(part_idx, chunk_data)
-                    await ack_any()
+                    if inflight:
+                        await ack_any()
+                        continue
+                    if retry_parts:
+                        continue
+                    if queue_exhausted:
+                        async with lock:
+                            current = uploaded_bytes
+                        await maybe_report(current, force=True)
+                        return
             finally:
                 for pending in list(inflight.keys()):
                     if not pending.done():
@@ -468,6 +622,8 @@ class FastTelethon:
                         await sender.disconnect()
                     except Exception:
                         logger.debug("关闭额外上传连接失败", exc_info=True)
+
+        pacer.on_file_success(total_parts=total_parts, had_flood=file_flood_events > 0)
 
         # 返回 Telegram 官方需要的 InputFile 凭证对象
         if is_big:
