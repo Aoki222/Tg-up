@@ -12,10 +12,10 @@ async def test_pool_reuses_connections(tmp_path: Path) -> None:
     await open_pool(path)
     try:
         async with AsyncExitStack() as stack:
-            seen = [id(await stack.enter_async_context(get_db())) for _ in range(POOL_SIZE)]
+            seen = [(await stack.enter_async_context(get_db()))._conn.get_server_pid() for _ in range(POOL_SIZE)]
             assert len(set(seen)) == POOL_SIZE
         async with get_db() as again:
-            assert id(again) in seen
+            assert again._conn.get_server_pid() in seen
     finally:
         await close_pool()
 
