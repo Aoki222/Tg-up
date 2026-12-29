@@ -103,7 +103,8 @@ async def test_concurrent_topic_creation_deduped_by_pg_advisory_lock(tmp_path: P
         await close_pool()
 
 
-async def test_shared_settings_hot_sync_across_nodes(tmp_path: Path) -> None:
+async def test_shared_settings_hot_sync_across_nodes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TARGET_CHAT_ID", "-100123456")
     await init_db(auto_import_legacy=False)
     try:
         import shutil
