@@ -25,6 +25,13 @@ services:
       API_HOST: "0.0.0.0"
       API_PORT: "8421"
       APP_CHANNEL: "latest"
+      # 纯 PostgreSQL 模式（复用主 VPS 同一个 PostgreSQL 实例的独立库 tg_up）
+      # 主力 VPS：postgresql://tg_up_user:密码@postgres:5432/tg_up
+      # 异地 VPS：postgresql://tg_up_user:密码@100.x.x.x:5432/tg_up（走 Tailscale 内网）
+      DATABASE_URL: "${DATABASE_URL:-postgresql://tg_up_user:change_me@postgres:5432/tg_up}"
+      # 每台 VPS 唯一标识（用于按节点隔离本地文件任务；留空首次启动自动生成并固化）
+      NODE_ID: "${NODE_ID:-}"
+      NODE_DISPLAY_NAME: "${NODE_DISPLAY_NAME:-}"
     volumes:
       - ./download:/app/download
       - ./sessions:/app/sessions

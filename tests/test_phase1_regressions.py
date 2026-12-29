@@ -145,12 +145,16 @@ def test_hidden_ancestor_of_root_does_not_block(tmp_path: Path) -> None:
 async def test_cancelled_borrowers_do_not_exhaust_pool(tmp_path: Path) -> None:
     await open_pool(tmp_path / "app.db")
     try:
+        async with get_db() as db:
+            await db.execute("CREATE TABLE IF NOT EXISTS t (x INTEGER)")
+            await db.execute("DELETE FROM t")
+            await db.commit()
+
         for _ in range(POOL_SIZE + 2):
             started = asyncio.Event()
 
             async def hold() -> None:
                 async with get_db() as db:
-                    await db.execute("CREATE TABLE IF NOT EXISTS t (x INTEGER)")
                     await db.execute("INSERT INTO t VALUES (1)")
                     started.set()
                     await asyncio.sleep(30)
@@ -168,6 +172,9 @@ async def test_cancelled_borrowers_do_not_exhaust_pool(tmp_path: Path) -> None:
 
         assert await asyncio.wait_for(query(), timeout=10) == 0
     finally:
+        async with get_db() as db:
+            await db.execute("DROP TABLE IF EXISTS t")
+            await db.commit()
         await close_pool()
 
 

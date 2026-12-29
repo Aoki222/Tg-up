@@ -13,6 +13,7 @@ import uuid
 
 from pathlib import Path
 
+from ..config import get_node_id
 from ..database.connection import get_db
 from ..domain import limits
 from ..domain.schedule_key import (
@@ -69,7 +70,22 @@ async def _requeue_ids(database, task_ids: list[int], status: str, error_message
 
 
 class TaskRepository:
-    """upload_tasks 持久化。返回行字典，领域 Task 由调用方装配。"""
+    """upload_tasks 持久化（支持多 VPS 按 node_id 隔离任务，看板可按节点或全集群查看）。"""
+
+    def __init__(self, node_id: str | None = None) -> None:
+        self._explicit_node_id = (node_id or "").strip() or None
+
+    def _node_id(self) -> str:
+        return self._explicit_node_id or get_node_id()
+
+    def _resolve_filter_node(self, node_id: str | None) -> str | None:
+        """node_id=None 默认只看本机；node_id='all' 查看全集群；其余看指定节点。"""
+        if not isinstance(node_id, str):
+            return self._node_id()
+        cleaned = node_id.strip()
+        if cleaned.lower() == "all":
+            return None
+        return cleaned or self._node_id()
 
     async def add_task(
         self,
@@ -93,10 +109,12 @@ class TaskRepository:
         """插入一条任务。封面需求和 after_success 入库时拍快照。"""
         born = extract_source_born_at(Path(file_path))
         natural_key = make_natural_key(file_path)
+        node_id = self._node_id()
         async with get_db() as database:
             cursor = await database.execute(
                 """INSERT INTO upload_tasks
                 (
+                   node_id,
                    task_id,
                    file_path,
                    file_name,
@@ -118,8 +136,10 @@ class TaskRepository:
                    natural_key,
                    source_mtime
                    )
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   RETURNING id""",
                 (
+                    node_id,
                     str(uuid.uuid4()),
                     file_path,
                     file_name,
@@ -148,13 +168,14 @@ class TaskRepository:
             return int(task_id)
 
     async def find_active_by_file_path(self, file_path: str) -> int | None:
-        """未完成任务按绝对路径去重。结束的行由 find_ingest_block 再认指纹。"""
+        """未完成任务按本机绝对路径去重。结束的行由 find_ingest_block 再认指纹。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE file_path = ? AND status NOT IN ('success', 'failed')
+                   WHERE node_id = ? AND file_path = ? AND status NOT IN ('success', 'failed')
                    LIMIT 1""",
-                (file_path,),
+                (node_id, file_path),
             ) as cursor:
                 row = await cursor.fetchone()
                 return int(row[0]) if row else None
@@ -165,22 +186,14 @@ class TaskRepository:
         file_size: int,
         source_mtime: float | None,
     ) -> tuple[str, int] | None:
-        """自动入库是否该跳过。
-
-        返回 ("active", id) 表示还有未完成任务。
-        返回 ("same", id) 表示最近一条结束记录和当前文件是同一份。
-        返回 None 表示可以再插一条。
-
-        删除成功只比路径和大小：同步或转码经常把 mtime 改成现在。
-        保留、归档成功，以及失败，还要比 source_mtime。失败的文件并没有被删掉。
-        旧行 source_mtime 为空时，只比大小。
-        """
+        """自动入库是否该跳过（仅在当前 node_id 范围内比对本地文件指纹）。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE file_path = ? AND status NOT IN ('success', 'failed')
+                   WHERE node_id = ? AND file_path = ? AND status NOT IN ('success', 'failed')
                    LIMIT 1""",
-                (file_path,),
+                (node_id, file_path),
             ) as cursor:
                 active = await cursor.fetchone()
             if active is not None:
@@ -188,10 +201,10 @@ class TaskRepository:
             async with database.execute(
                 """SELECT id, status, file_size, source_mtime, after_success
                    FROM upload_tasks
-                   WHERE file_path = ?
+                   WHERE node_id = ? AND file_path = ?
                    ORDER BY id DESC
                    LIMIT 1""",
-                (file_path,),
+                (node_id, file_path),
             ) as cursor:
                 row = await cursor.fetchone()
         if row is None:
@@ -221,56 +234,59 @@ class TaskRepository:
         return int(counts.get(worker_name, 0))
 
     async def count_active_by_workers(self) -> dict[str, int]:
-        """一次查出每个 worker 的 assigned+uploading 数量。"""
+        """一次查出本机每个 worker 的 assigned+uploading 数量。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT COALESCE(assigned_worker, assigned_bot) AS worker, COUNT(*) AS n
                    FROM upload_tasks
-                   WHERE status IN ('assigned', 'uploading')
+                   WHERE node_id = ?
+                     AND status IN ('assigned', 'uploading')
                      AND COALESCE(assigned_worker, assigned_bot) IS NOT NULL
-                   GROUP BY worker"""
+                   GROUP BY worker""",
+                (node_id,),
             ) as cursor:
                 rows = await cursor.fetchall()
                 return {str(row[0]): int(row[1]) for row in rows}
 
     async def fetch_pending_tasks(self, limit: int, order: str = "oldest") -> list[dict]:
-        """只捞 Telegram 的 pending。oversized 不在这里，避免自动分给 Bot。
-
-        oldest 入库顺序。natural 自然排序。created 创建时间，相同则小文件。
-        smallest 文件大小，相同则创建时间。语句从固定表里取，不拼接配置原文。
-        """
+        """只捞本机 node_id 下 Telegram 的 pending。oversized 不在这里。"""
         ordering = {
             "natural": "natural_key ASC, id ASC",
             "created": "source_born_at ASC, file_size ASC, id ASC",
             "smallest": "file_size ASC, source_born_at ASC, id ASC",
         }.get(order, "id ASC")
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 f"""SELECT * FROM upload_tasks
-                   WHERE status IN ('pending', 'retrying')
+                   WHERE node_id = ?
+                     AND status IN ('pending', 'retrying')
                      AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
                    ORDER BY {ordering} LIMIT ?""",
-                (limit,),
+                (node_id, limit),
             ) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
 
     async def claim_task(self, task_id: int, worker_name: str) -> str | None:
-        """用带状态条件的 CAS 抢占 pending。成功返回这一轮租约，失败返回 None。"""
+        """用带状态与 node_id 条件的 CAS 抢占本机 pending。"""
         token = uuid.uuid4().hex
+        node_id = self._node_id()
         async with get_db() as database:
             cursor = await database.execute(
                 """UPDATE upload_tasks SET status = 'assigned',
                    assigned_worker = ?, claim_token = ?, assigned_at = CURRENT_TIMESTAMP
-                   WHERE id = ? AND status IN ('pending', 'retrying')
+                   WHERE id = ? AND node_id = ? AND status IN ('pending', 'retrying')
                      AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'""",
-                (worker_name, token, task_id),
+                (worker_name, token, task_id, node_id),
             )
             await database.commit()
             return token if cursor.rowcount > 0 else None
 
     async def claim_oversized(self, task_id: int, worker_name: str) -> str | None:
-        """手动把 oversized 交给个人号。切片进行中的行抢不到，成功返回租约。"""
+        """手动把本机 oversized 交给个人号。切片进行中的行抢不到，成功返回租约。"""
         token = uuid.uuid4().hex
+        node_id = self._node_id()
         blocked = tuple(sorted(ACTIVE_SLICE_PHASES))
         placeholders = ",".join("?" * len(blocked))
         async with get_db() as database:
@@ -278,12 +294,12 @@ class TaskRepository:
                 f"""UPDATE upload_tasks SET status = 'assigned',
                    assigned_worker = ?, claim_token = ?, assigned_at = CURRENT_TIMESTAMP,
                    error_msg = NULL, slice_phase = 'idle'
-                   WHERE id = ? AND status = 'oversized' AND parent_id IS NULL
+                   WHERE id = ? AND node_id = ? AND status = 'oversized' AND parent_id IS NULL
                      AND NOT EXISTS (
                          SELECT 1 FROM upload_slices WHERE parent_id = upload_tasks.id
                      )
                      AND COALESCE(slice_phase, 'idle') NOT IN ({placeholders})""",
-                (worker_name, token, task_id, *blocked),
+                (worker_name, token, task_id, node_id, *blocked),
             )
             await database.commit()
             return token if cursor.rowcount > 0 else None
@@ -373,16 +389,15 @@ class TaskRepository:
         带租约时，超时回收已经换过主人的行不会被旧 Worker 改掉。
         """
         limit = _bot_limit()
+        fallback_status = "failed" if int(retry_count) >= int(max_retries) else "pending"
         async with get_db() as database:
             cursor = await database.execute(
                 """UPDATE upload_tasks SET
                    status = CASE
-                       WHEN parent_id IS NOT NULL AND ? >= ? THEN 'failed'
-                       WHEN parent_id IS NOT NULL THEN 'pending'
+                       WHEN parent_id IS NOT NULL THEN ?
                        WHEN file_size > ? AND COALESCE(NULLIF(platform, ''), 'telegram') = 'telegram'
                            THEN 'oversized'
-                       WHEN ? >= ? THEN 'failed'
-                       ELSE 'pending'
+                       ELSE ?
                    END,
                    retry_count = ?, error_msg = ?,
                    assigned_worker = NULL, assigned_at = NULL, started_at = NULL,
@@ -390,11 +405,9 @@ class TaskRepository:
                    WHERE id = ?"""
                 + (" AND claim_token = ?" if claim_token else ""),
                 (
-                    retry_count,
-                    max_retries,
+                    fallback_status,
                     limit,
-                    retry_count,
-                    max_retries,
+                    fallback_status,
                     retry_count,
                     error_message[:500],
                     task_id,
@@ -425,13 +438,15 @@ class TaskRepository:
             return cursor.rowcount > 0
 
     async def release_tasks_for_worker(self, worker_name: str, error_message: str) -> list[int]:
-        """这个号名下还挂着的 assigned/uploading 全部释放，不增加 retry_count。返回被释放的 id。"""
+        """本机这个号名下还挂着的 assigned/uploading 全部释放，不增加 retry_count。返回被释放的 id。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE COALESCE(assigned_worker, assigned_bot) = ?
+                   WHERE node_id = ?
+                     AND COALESCE(assigned_worker, assigned_bot) = ?
                      AND status IN ('assigned', 'uploading')""",
-                (worker_name,),
+                (node_id, worker_name),
             ) as cursor:
                 task_ids = [int(row[0]) for row in await cursor.fetchall()]
             if not task_ids:
@@ -446,39 +461,49 @@ class TaskRepository:
                    error_msg = ?,
                    assigned_worker = NULL, assigned_at = NULL, started_at = NULL,
                    claim_token = NULL
-                   WHERE COALESCE(assigned_worker, assigned_bot) = ? AND status IN ('assigned', 'uploading')""",
-                (_bot_limit(), error_message[:500], worker_name),
+                   WHERE node_id = ?
+                     AND COALESCE(assigned_worker, assigned_bot) = ?
+                     AND status IN ('assigned', 'uploading')""",
+                (_bot_limit(), error_message[:500], node_id, worker_name),
             )
             await database.commit()
             return task_ids
 
     async def list_failed_root_ids(self) -> list[int]:
-        """失败列里的源任务。分段失败行另算。"""
+        """本机失败列里的源任务。分段失败行另算。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'failed' AND parent_id IS NULL
-                   ORDER BY id ASC"""
+                   WHERE node_id = ? AND status = 'failed' AND parent_id IS NULL
+                   ORDER BY id ASC""",
+                (node_id,),
             ) as cursor:
                 return [int(row[0]) for row in await cursor.fetchall()]
 
     async def list_oversized_root_ids(self) -> list[int]:
-        """过大列里的源文件。分段子任务不算。"""
+        """本机过大列里的源文件。分段子任务不算。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'oversized' AND parent_id IS NULL
-                   ORDER BY id ASC"""
+                   WHERE node_id = ? AND status = 'oversized' AND parent_id IS NULL
+                   ORDER BY id ASC""",
+                (node_id,),
             ) as cursor:
                 return [int(row[0]) for row in await cursor.fetchall()]
 
     async def list_success_page(
-        self, *, scope: str, page: int, page_size: int
+        self, *, scope: str, page: int, page_size: int, node_id: str | None = None
     ) -> tuple[list[dict], int]:
-        """成功记录分页。源文件那条切片记账不计入，各段计入。"""
+        """成功记录分页。支持 node_id='all' 查看全集群汇总。"""
+        target_node = self._resolve_filter_node(node_id)
         where = """status = 'success'
                    AND NOT (parent_id IS NULL AND COALESCE(slice_parts, 0) > 0)"""
         params: list[object] = []
+        if target_node is not None:
+            where += " AND node_id = ?"
+            params.append(target_node)
         if scope == "today":
             start_utc, end_utc = _local_today_utc_bounds()
             where += " AND finished_at >= ? AND finished_at < ?"
@@ -492,42 +517,51 @@ class TaskRepository:
                 row = await cursor.fetchone()
                 total = int(row[0] if row else 0)
             async with database.execute(
-                f"""SELECT id, file_name, file_size, folder_name, finished_at,
+                f"""SELECT id, node_id, file_name, file_size, folder_name, finished_at,
                            part_index, part_count, platform, dest_id, remote_id
                     FROM upload_tasks
                     WHERE {where}
-                    ORDER BY finished_at IS NULL, finished_at DESC, id DESC
+                    ORDER BY finished_at DESC NULLS LAST, id DESC
                     LIMIT ? OFFSET ?""",
                 [*params, page_size, offset],
             ) as cursor:
                 items = [dict(row) for row in await cursor.fetchall()]
         return items, total
 
-    async def list_status_page(self, status: str, page: int, page_size: int) -> tuple[list[dict], int]:
-        """失败或过大列的分页。计数和列表用同一个状态。"""
+    async def list_status_page(
+        self, status: str, page: int, page_size: int, *, node_id: str | None = None
+    ) -> tuple[list[dict], int]:
+        """失败或过大列的分页。支持 node_id='all' 查看全集群汇总。"""
         if status not in {"failed", "oversized"}:
             return [], 0
+        target_node = self._resolve_filter_node(node_id)
+        where = "status = ?"
+        params: list[object] = [status]
+        if target_node is not None:
+            where += " AND node_id = ?"
+            params.append(target_node)
         offset = max(0, page - 1) * page_size
         async with get_db() as database:
             async with database.execute(
-                "SELECT COUNT(*) FROM upload_tasks WHERE status = ?",
-                (status,),
+                f"SELECT COUNT(*) FROM upload_tasks WHERE {where}",
+                params,
             ) as cursor:
                 row = await cursor.fetchone()
                 total = int(row[0] if row else 0)
             async with database.execute(
-                """SELECT * FROM upload_tasks
-                   WHERE status = ?
+                f"""SELECT * FROM upload_tasks
+                   WHERE {where}
                    ORDER BY id DESC
                    LIMIT ? OFFSET ?""",
-                (status, page_size, offset),
+                [*params, page_size, offset],
             ) as cursor:
                 items = [dict(item) for item in await cursor.fetchall()]
         return items, total
 
     async def reconcile_stale_tasks(self) -> int:
-        """进程刚起来时内存队列是空的，assigned / uploading 都是幽灵任务。"""
+        """进程刚起来时只回收本机 node_id 的幽灵任务，不误伤其他在线 VPS。"""
         limit = _bot_limit()
+        node_id = self._node_id()
         async with get_db() as database:
             cursor = await database.execute(
                 """UPDATE upload_tasks SET
@@ -545,8 +579,8 @@ class TaskRepository:
                            THEN COALESCE(NULLIF(error_msg, ''), ?)
                        ELSE 'recovered on startup'
                    END
-                   WHERE status IN ('assigned', 'uploading')""",
-                (limit, limit, limits.OVERSIZED_REASON),
+                   WHERE node_id = ? AND status IN ('assigned', 'uploading')""",
+                (limit, limit, limits.OVERSIZED_REASON, node_id),
             )
             await database.commit()
             return cursor.rowcount
@@ -556,20 +590,24 @@ class TaskRepository:
         uploading_timeout_seconds: int = 1200,
         assigned_timeout_seconds: int = 600,
     ) -> list[int]:
-        """运行中兜底：作废租约，把超时任务打回 pending。返回被回收的 id，供取消在途发送。"""
+        """运行中兜底：只回收本机 node_id 的超时任务。"""
         limit = _bot_limit()
+        node_id = self._node_id()
+        now_utc = datetime.now(timezone.utc)
+        uploading_cutoff = (now_utc - timedelta(seconds=uploading_timeout_seconds)).strftime("%Y-%m-%d %H:%M:%S")
+        assigned_cutoff = (now_utc - timedelta(seconds=assigned_timeout_seconds)).strftime("%Y-%m-%d %H:%M:%S")
         async with get_db() as database:
-            await database.execute("BEGIN IMMEDIATE")
+            await database.execute("BEGIN")
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'uploading' AND started_at < datetime('now', ?)""",
-                (f"-{uploading_timeout_seconds} seconds",),
+                   WHERE node_id = ? AND status = 'uploading' AND started_at < ?""",
+                (node_id, uploading_cutoff),
             ) as cursor:
                 uploading_ids = [int(row[0]) for row in await cursor.fetchall()]
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'assigned' AND assigned_at < datetime('now', ?)""",
-                (f"-{assigned_timeout_seconds} seconds",),
+                   WHERE node_id = ? AND status = 'assigned' AND assigned_at < ?""",
+                (node_id, assigned_cutoff),
             ) as cursor:
                 assigned_ids = [int(row[0]) for row in await cursor.fetchall()]
             if not uploading_ids and not assigned_ids:
@@ -587,8 +625,8 @@ class TaskRepository:
                        assigned_worker = NULL,
                        assigned_at = NULL, started_at = NULL, claim_token = NULL,
                        error_msg = 'timeout recovered'
-                       WHERE status = 'uploading' AND id IN ({placeholders})""",
-                    (limit, *uploading_ids),
+                       WHERE node_id = ? AND status = 'uploading' AND id IN ({placeholders})""",
+                    (limit, node_id, *uploading_ids),
                 )
             if assigned_ids:
                 placeholders = ",".join("?" for _ in assigned_ids)
@@ -602,19 +640,21 @@ class TaskRepository:
                        assigned_worker = NULL,
                        assigned_at = NULL, started_at = NULL, claim_token = NULL,
                        error_msg = 'assigned timeout recovered'
-                       WHERE status = 'assigned' AND id IN ({placeholders})""",
-                    (limit, *assigned_ids),
+                       WHERE node_id = ? AND status = 'assigned' AND id IN ({placeholders})""",
+                    (limit, node_id, *assigned_ids),
                 )
             await database.commit()
             return list(dict.fromkeys([*uploading_ids, *assigned_ids]))
 
     async def fetch_preparing_tasks(self) -> list[dict]:
-        """启动时把未做完的封面任务重新丢给预览池。"""
+        """启动时把本机未做完的封面任务重新丢给预览池。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT * FROM upload_tasks
-                   WHERE status = 'preparing'
-                   ORDER BY id ASC"""
+                   WHERE node_id = ? AND status = 'preparing'
+                   ORDER BY id ASC""",
+                (node_id,),
             ) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
 
@@ -693,19 +733,25 @@ class TaskRepository:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
 
-    async def list_board_tasks(self) -> list[dict]:
-        """看板热快照：只含进行中的任务。失败和过大走 list_status_page。"""
+    async def list_board_tasks(self, *, node_id: str | None = None) -> list[dict]:
+        """看板热快照：只含进行中的任务。支持 node_id='all' 查看全集群汇总。"""
+        target_node = self._resolve_filter_node(node_id)
+        where = "status IN ('preparing', 'pending', 'retrying', 'assigned', 'uploading')"
+        params: list[object] = []
+        if target_node is not None:
+            where += " AND node_id = ?"
+            params.append(target_node)
         async with get_db() as database:
             async with database.execute(
-                """SELECT * FROM upload_tasks
-                   WHERE status IN ('preparing', 'pending', 'retrying', 'assigned', 'uploading')
-                   ORDER BY id ASC"""
+                f"SELECT * FROM upload_tasks WHERE {where} ORDER BY id ASC",
+                params,
             ) as cursor:
                 active = [dict(row) for row in await cursor.fetchall()]
         return active
 
-    async def count_board_statuses(self) -> dict[str, int]:
-        """看板列计数。retrying 计入 pending。"""
+    async def count_board_statuses(self, *, node_id: str | None = None) -> dict[str, int]:
+        """看板列计数。支持 node_id='all' 查看全集群汇总。"""
+        target_node = self._resolve_filter_node(node_id)
         counts = {
             "preparing": 0,
             "pending": 0,
@@ -716,31 +762,36 @@ class TaskRepository:
             "success": 0,
             "success_today": 0,
         }
+        node_clause = "AND node_id = ?" if target_node is not None else ""
+        node_params: tuple[object, ...] = (target_node,) if target_node is not None else ()
         async with get_db() as database:
             async with database.execute(
-                """SELECT status, COUNT(*) AS n FROM upload_tasks
+                f"""SELECT status, COUNT(*) AS n FROM upload_tasks
                    WHERE status IN (
                        'preparing', 'pending', 'retrying', 'assigned', 'uploading',
                        'oversized', 'failed', 'success'
                      )
+                     {node_clause}
                      AND NOT (
                        status = 'success'
                        AND parent_id IS NULL
                        AND COALESCE(slice_parts, 0) > 0
                      )
-                   GROUP BY status"""
+                   GROUP BY status""",
+                node_params,
             ) as cursor:
                 rows = await cursor.fetchall()
             start_utc, end_utc = _local_today_utc_bounds()
             async with database.execute(
-                """SELECT COUNT(*) FROM upload_tasks
+                f"""SELECT COUNT(*) FROM upload_tasks
                    WHERE status = 'success'
+                     {node_clause}
                      AND NOT (
                        parent_id IS NULL
                        AND COALESCE(slice_parts, 0) > 0
                      )
                      AND finished_at >= ? AND finished_at < ?""",
-                (start_utc, end_utc),
+                (*node_params, start_utc, end_utc),
             ) as cursor:
                 today = await cursor.fetchone()
                 counts["success_today"] = int(today[0] if today else 0)
@@ -784,14 +835,13 @@ class TaskRepository:
         return "ok"
 
     async def requeue_all_failed(self) -> tuple[int, int, int]:
-        """重置 failed。缺文件跳过；超过 Bot 上限改为 oversized，不回到 Bot。
-
-        返回 (retried, skipped, parked)。
-        """
+        """重置本机 failed。缺文件跳过；超过 Bot 上限改为 oversized，不回到 Bot。"""
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id, file_path, file_size, platform FROM upload_tasks
-                   WHERE status = 'failed'"""
+                   WHERE node_id = ? AND status = 'failed'""",
+                (node_id,),
             ) as cursor:
                 rows = await cursor.fetchall()
         ready: list[int] = []
@@ -850,47 +900,63 @@ class TaskRepository:
         return deleted
 
     async def record_unmatched(self, file_path: str, file_name: str, folder_name: str, file_size: int) -> None:
-        """没有路由的文件只记账，不进入上传队列。"""
+        """没有路由的文件只按本机 node_id 记账，不进入上传队列。"""
+        node_id = self._node_id()
         async with get_db() as database:
             await database.execute(
-                """INSERT INTO unmatched_files (file_path, file_name, folder_name, file_size, discovered_at)
-                   VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                   ON CONFLICT(file_path) DO UPDATE SET
+                """INSERT INTO unmatched_files (node_id, file_path, file_name, folder_name, file_size, discovered_at)
+                   VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(node_id, file_path) DO UPDATE SET
                      file_name = excluded.file_name,
                      folder_name = excluded.folder_name,
                      file_size = excluded.file_size,
                      discovered_at = CURRENT_TIMESTAMP""",
-                (file_path, file_name, folder_name, file_size),
+                (node_id, file_path, file_name, folder_name, file_size),
             )
             await database.commit()
 
     async def clear_unmatched(self, file_path: str) -> None:
+        node_id = self._node_id()
         async with get_db() as database:
-            await database.execute("DELETE FROM unmatched_files WHERE file_path = ?", (file_path,))
+            await database.execute(
+                "DELETE FROM unmatched_files WHERE node_id = ? AND file_path = ?",
+                (node_id, file_path),
+            )
             await database.commit()
 
-    async def list_unmatched(self, limit: int = 100) -> list[dict]:
+    async def list_unmatched(self, limit: int = 100, *, node_id: str | None = None) -> list[dict]:
+        target_node = self._resolve_filter_node(node_id)
         async with get_db() as database:
+            if target_node is not None:
+                async with database.execute(
+                    """SELECT id, node_id, file_path, file_name, folder_name, file_size, discovered_at
+                       FROM unmatched_files WHERE node_id = ? ORDER BY id DESC LIMIT ?""",
+                    (target_node, limit),
+                ) as cursor:
+                    return [dict(row) for row in await cursor.fetchall()]
             async with database.execute(
-                """SELECT id, file_path, file_name, folder_name, file_size, discovered_at
+                """SELECT id, node_id, file_path, file_name, folder_name, file_size, discovered_at
                    FROM unmatched_files ORDER BY id DESC LIMIT ?""",
                 (limit,),
             ) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
 
     async def delete_all_failed(self) -> int:
-        """删除库里全部 failed 行。"""
+        """删除本机全部 failed 源行。"""
+        node_id = self._node_id()
         async with get_db() as database:
             cursor = await database.execute(
-                "DELETE FROM upload_tasks WHERE status = 'failed' AND parent_id IS NULL"
+                "DELETE FROM upload_tasks WHERE node_id = ? AND status = 'failed' AND parent_id IS NULL",
+                (node_id,),
             )
             await database.commit()
             return cursor.rowcount
 
     async def get_tasks_status_by_paths(self, file_paths: list[str]) -> dict[str, dict]:
-        """批量获取文件在 upload_tasks 和 unmatched_files 中的状态。"""
+        """批量获取本机文件在 upload_tasks 和 unmatched_files 中的状态。"""
         if not file_paths:
             return {}
+        node_id = self._node_id()
         result: dict[str, dict] = {}
         async with get_db() as database:
             for offset in range(0, len(file_paths), 400):
@@ -899,9 +965,9 @@ class TaskRepository:
                 async with database.execute(
                     f"""SELECT file_path, status, error_msg, id
                         FROM upload_tasks
-                        WHERE file_path IN ({placeholders})
+                        WHERE node_id = ? AND file_path IN ({placeholders})
                         ORDER BY id ASC""",
-                    chunk,
+                    (node_id, *chunk),
                 ) as cursor:
                     for row in await cursor.fetchall():
                         r = dict(row)
@@ -913,8 +979,8 @@ class TaskRepository:
                 async with database.execute(
                     f"""SELECT file_path
                         FROM unmatched_files
-                        WHERE file_path IN ({placeholders})""",
-                    chunk,
+                        WHERE node_id = ? AND file_path IN ({placeholders})""",
+                    (node_id, *chunk),
                 ) as cursor:
                     for row in await cursor.fetchall():
                         fp = row["file_path"]
@@ -981,14 +1047,15 @@ class TaskRepository:
 
     async def insert_slice_plan(self, parent_id: int, segments: list[tuple[str, int]]) -> None:
         count = len(segments)
+        node_id = self._node_id()
         async with get_db() as database:
             await database.execute("DELETE FROM upload_slices WHERE parent_id = ?", (parent_id,))
             for index, (path, size) in enumerate(segments, start=1):
                 await database.execute(
                     """INSERT INTO upload_slices
-                       (parent_id, part_index, part_count, segment_path, segment_size, status)
-                       VALUES (?, ?, ?, ?, ?, 'planned')""",
-                    (parent_id, index, count, path, int(size)),
+                       (node_id, parent_id, part_index, part_count, segment_path, segment_size, status)
+                       VALUES (?, ?, ?, ?, ?, ?, 'planned')""",
+                    (node_id, parent_id, index, count, path, int(size)),
                 )
             await database.commit()
 
@@ -1082,17 +1149,18 @@ class TaskRepository:
             await database.commit()
 
     async def slice_parents_to_recover(self) -> list[int]:
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'oversized' AND parent_id IS NULL
+                   WHERE node_id = ? AND status = 'oversized' AND parent_id IS NULL
                      AND (
                          slice_parts IS NOT NULL
                          OR error_msg IN (?, ?)
-                         OR id IN (SELECT parent_id FROM upload_slices)
+                         OR id IN (SELECT parent_id FROM upload_slices WHERE node_id = ?)
                      )
                    ORDER BY id ASC""",
-                (MSG_WAIT, MSG_CUTTING),
+                (node_id, MSG_WAIT, MSG_CUTTING, node_id),
             ) as cursor:
                 return [int(row[0]) for row in await cursor.fetchall()]
 
@@ -1137,11 +1205,13 @@ class TaskRepository:
             await database.commit()
 
     async def failed_slice_child_ids(self) -> list[int]:
+        node_id = self._node_id()
         async with get_db() as database:
             async with database.execute(
                 """SELECT id FROM upload_tasks
-                   WHERE status = 'failed' AND parent_id IS NOT NULL
-                   ORDER BY id ASC"""
+                   WHERE node_id = ? AND status = 'failed' AND parent_id IS NOT NULL
+                   ORDER BY id ASC""",
+                (node_id,),
             ) as cursor:
                 return [int(row[0]) for row in await cursor.fetchall()]
 
@@ -1160,7 +1230,7 @@ class TaskRepository:
         single_page: int,
         content_page: int,
     ) -> int:
-        """插入一段普通上传任务。文件在 data/slices，群和话题沿用源任务。"""
+        """插入一段普通上传任务。文件在 data/slices，群、话题和 node_id 沿用源任务。"""
         platform = str(parent.get("platform") or "telegram")
         chat_id = int(parent.get("chat_id") or 0)
         dest_id = parent.get("dest_id") or (str(chat_id) if platform == "telegram" else "")
@@ -1170,17 +1240,20 @@ class TaskRepository:
         parent_born = parent.get("source_born_at")
         born = float(parent_born) if parent_born is not None else UNKNOWN_SOURCE_BORN
         natural_key = child_natural_key(parent_key, part_index)
+        node_id = str(parent.get("node_id") or self._node_id())
         async with get_db() as database:
             cursor = await database.execute(
                 """INSERT INTO upload_tasks
                 (
-                   task_id, file_path, file_name, folder_name, file_size, chat_id,
+                   node_id, task_id, file_path, file_name, folder_name, file_size, chat_id,
                    caption, single_page, content_page, page_path, status, max_retries,
                    after_success, platform, dest_id, dest_extra, error_msg,
                    parent_id, part_index, part_count, source_born_at, natural_key
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                RETURNING id""",
                 (
+                    node_id,
                     str(uuid.uuid4()),
                     file_path,
                     file_name,

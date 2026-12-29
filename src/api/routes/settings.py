@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException
 
 from pydantic import BaseModel
 
+from ...adapters.db.shared_settings import push_hub_to_pg
 from ...pipeline.ingest.policy import inspect_path_route, path_is_inside_roots, watch_roots
 from ..app_auth import require_token
 from ..fs_browser import fs_browser
@@ -45,6 +46,7 @@ def register(app: FastAPI) -> None:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except Exception as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        await push_hub_to_pg(hub)
         fs_browser.invalidate()
         return saved
 
@@ -61,6 +63,7 @@ def register(app: FastAPI) -> None:
                 root["enabled"] = new_state
 
         saved = hub.mutate(apply)
+        await push_hub_to_pg(hub)
         fs_browser.invalidate()
         new_state = saved.get("watch_enabled", True)
         return {
@@ -95,6 +98,7 @@ def register(app: FastAPI) -> None:
         saved = hub.mutate(apply)
         if saved is None:
             raise HTTPException(status_code=404, detail="未找到该物理根路径配置")
+        await push_hub_to_pg(hub)
         fs_browser.invalidate()
         return {
             "path": target_path,
@@ -154,6 +158,7 @@ def register(app: FastAPI) -> None:
             current["routes"] = routes
 
         saved = hub.mutate(apply) or {}
+        await push_hub_to_pg(hub)
         fs_browser.invalidate()
         return {"path": target_path, "routes": saved.get("routes", []), "revision": saved.get("revision")}
 
@@ -179,6 +184,7 @@ def register(app: FastAPI) -> None:
             ]
 
         saved = hub.mutate(apply) or {}
+        await push_hub_to_pg(hub)
         fs_browser.invalidate()
         return {"path": str(target), "routes": saved.get("routes", []), "revision": saved.get("revision")}
 

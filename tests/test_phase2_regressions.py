@@ -127,7 +127,7 @@ async def test_db_indexes_and_utc_today_bounds(tmp_path: Path, monkeypatch: pyte
         await init_db()
         async with get_db() as db:
             async with db.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'"
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"
             ) as cursor:
                 indexes = {str(row[0]) for row in await cursor.fetchall()}
         assert "idx_assigned_worker_status" in indexes
@@ -378,10 +378,11 @@ async def test_touch_uploading_extends_lease(tmp_path: Path) -> None:
         token = await repo.claim_task(task_id, "bot")
         assert token
         assert await repo.mark_task_uploading(task_id, claim_token=token) is True
+        stale_time = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
         async with get_db() as db:
             await db.execute(
-                "UPDATE upload_tasks SET started_at = datetime('now', '-2 hours') WHERE id = ?",
-                (task_id,),
+                "UPDATE upload_tasks SET started_at = ? WHERE id = ?",
+                (stale_time, task_id),
             )
             await db.commit()
 

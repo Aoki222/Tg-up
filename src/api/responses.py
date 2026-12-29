@@ -13,6 +13,7 @@ class _Loose(BaseModel):
 
 class BoardTaskModel(_Loose):
     id: int
+    node_id: str | None = None
     file_name: str
     file_size: int
     folder_name: str | None = None

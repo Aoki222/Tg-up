@@ -16,13 +16,15 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from contextlib import AsyncExitStack
+
 from telethon.errors import BotMethodInvalidError, RPCError
 from telethon.tl.functions.messages import CreateForumTopicRequest
 
 from ..adapters.db.topics import list_topics, replace_topics, upsert_topic
 from ..adapters.task_store import TaskRepository
 from ..adapters.telegram.topics import forum_topics
-from ..database.connection import pool_is_open
+from ..database.connection import pg_advisory_lock, pool_is_open
 from ..logger import get_logger
 
 logger = get_logger(__name__)
@@ -112,63 +114,69 @@ class TopicCreator:
         lock = await self._lock_for(chat_id, lock_key)
         try:
             async with lock:
-                existing_topic_id = await self.task_repository.get_chat_topic(chat_id, topic_path)
-                if existing_topic_id is not None:
-                    return existing_topic_id
-
-                telegram_client = self.get_client()
-                if telegram_client is None:
-                    raise TopicSessionUnavailable("没有可用的 Telegram session，无法创建话题")
-
-                if hasattr(telegram_client, "get_entity"):
-                    try:
-                        entity = await telegram_client.get_entity(chat_id)
-                        if getattr(entity, "forum", None) is False:
-                            logger.info("目标不是论坛群，跳过建话题，直接发送到群聊 chat_id=%s", chat_id)
-                            return None
-                    except Exception:
-                        logger.debug("检查论坛属性失败，继续尝试匹配/建话题 chat_id=%s", chat_id, exc_info=True)
-
-                matched = await self._match_existing(telegram_client, chat_id, clean_title or folder_name)
-                if matched is not None:
-                    await self.task_repository.save_chat_topic(chat_id, matched, topic_path)
-                    logger.info(
-                        "复用群里同名话题 chat_id=%s topic_id=%s name=%s path=%s",
-                        chat_id,
-                        matched,
-                        clean_title or folder_name.strip(),
-                        topic_path,
-                    )
-                    return matched
-
-                create_title = clean_title or folder_name
-                try:
-                    result = await telegram_client(
-                        CreateForumTopicRequest(
-                            peer=chat_id,
-                            title=create_title,
-                            icon_color=random.choice(_TOPIC_COLORS),
+                # 跨多台 VPS 并发防重复建话题：当 PG 连接池已打开时，额外持有 PG 事务级咨询锁
+                async with AsyncExitStack() as stack:
+                    if pool_is_open():
+                        await stack.enter_async_context(
+                            pg_advisory_lock(f"tg_up:topic:{chat_id}:{lock_key}")
                         )
-                    )
-                except RPCError as err:
-                    if _is_non_forum_or_permission_error(err):
-                        logger.warning(
-                            "目标群不支持话题或当前账号无建话题权限，降级为无话题发送 chat_id=%s: %s",
+
+                    existing_topic_id = await self.task_repository.get_chat_topic(chat_id, topic_path)
+                    if existing_topic_id is not None:
+                        return existing_topic_id
+
+                    telegram_client = self.get_client()
+                    if telegram_client is None:
+                        raise TopicSessionUnavailable("没有可用的 Telegram session，无法创建话题")
+
+                    if hasattr(telegram_client, "get_entity"):
+                        try:
+                            entity = await telegram_client.get_entity(chat_id)
+                            if getattr(entity, "forum", None) is False:
+                                logger.info("目标不是论坛群，跳过建话题，直接发送到群聊 chat_id=%s", chat_id)
+                                return None
+                        except Exception:
+                            logger.debug("检查论坛属性失败，继续尝试匹配/建话题 chat_id=%s", chat_id, exc_info=True)
+
+                    matched = await self._match_existing(telegram_client, chat_id, clean_title or folder_name)
+                    if matched is not None:
+                        await self.task_repository.save_chat_topic(chat_id, matched, topic_path)
+                        logger.info(
+                            "复用群里同名话题 chat_id=%s topic_id=%s name=%s path=%s",
                             chat_id,
-                            err,
+                            matched,
+                            clean_title or folder_name.strip(),
+                            topic_path,
                         )
-                        return None
-                    raise
-                topic_id = _extract_topic_id(result)
-                await self.task_repository.save_chat_topic(chat_id, topic_id, topic_path)
-                # 正式进程里连接池已打开，顺手写入话题名单。单测没有库，不能在这里打开池。
-                if pool_is_open():
+                        return matched
+
+                    create_title = clean_title or folder_name
                     try:
-                        await upsert_topic("", chat_id, topic_id, create_title)
-                    except Exception:
-                        logger.debug("话题名单未写入 chat=%s topic=%s", chat_id, topic_id, exc_info=True)
-                logger.info("已创建群组话题 chat_id=%s topic_id=%s path=%s", chat_id, topic_id, topic_path)
-                return topic_id
+                        result = await telegram_client(
+                            CreateForumTopicRequest(
+                                peer=chat_id,
+                                title=create_title,
+                                icon_color=random.choice(_TOPIC_COLORS),
+                            )
+                        )
+                    except RPCError as err:
+                        if _is_non_forum_or_permission_error(err):
+                            logger.warning(
+                                "目标群不支持话题或当前账号无建话题权限，降级为无话题发送 chat_id=%s: %s",
+                                chat_id,
+                                err,
+                            )
+                            return None
+                        raise
+                    topic_id = _extract_topic_id(result)
+                    await self.task_repository.save_chat_topic(chat_id, topic_id, topic_path)
+                    if pool_is_open():
+                        try:
+                            await upsert_topic("", chat_id, topic_id, create_title)
+                        except Exception:
+                            logger.debug("话题名单未写入 chat=%s topic=%s", chat_id, topic_id, exc_info=True)
+                    logger.info("已创建群组话题 chat_id=%s topic_id=%s path=%s", chat_id, topic_id, topic_path)
+                    return topic_id
         finally:
             await self._release_lock(chat_id, lock_key)
 

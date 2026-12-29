@@ -1,14 +1,11 @@
-"""初始化表结构，并给旧库补列。
-
-CREATE TABLE IF NOT EXISTS 不会改已有表。新列用 ALTER 加上，再把旧的
-Telegram 列复制到 platform / dest_id / dest_extra / remote_id / assigned_worker。
-复制不覆盖已有值，也不清空旧列。新写入只维护新列；chat_id 因 NOT NULL 仍写。
-"""
+"""PostgreSQL 表结构初始化与向前兼容升级（支持多 VPS node_id 隔离与共享策略同步）。"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+from ..config import DATABASE_PATH, PROJECT_DIR, get_node_id
 from ..logger import get_logger
 from .connection import get_db, open_pool
 
@@ -16,86 +13,88 @@ logger = get_logger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS upload_tasks (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id         TEXT    NOT NULL UNIQUE,          -- UUID
-    telegram_msg_id TEXT,                         -- 旧列，成功回执改记 remote_id
+    id              BIGSERIAL PRIMARY KEY,
+    node_id         TEXT    NOT NULL DEFAULT 'default',
+    task_id         TEXT    NOT NULL UNIQUE,
+    telegram_msg_id TEXT,
     file_path       TEXT    NOT NULL,
     file_name       TEXT    NOT NULL,
     folder_name     TEXT,
-    file_size       INTEGER NOT NULL DEFAULT 0,
-    chat_id         INTEGER NOT NULL,         -- 仅满足非空；发送以 dest_id 为准
-    topic_id        INTEGER,                      -- 旧列，新任务不再写入，话题在 dest_extra
+    file_size       BIGINT  NOT NULL DEFAULT 0,
+    chat_id         BIGINT  NOT NULL,
+    topic_id        BIGINT,
     caption         TEXT    DEFAULT '',
-    
+
     single_page     INTEGER NOT NULL DEFAULT 0,
-    content_page     INTEGER NOT NULL DEFAULT 0,
-    page_path        TEXT    DEFAULT NULL,
-    
+    content_page    INTEGER NOT NULL DEFAULT 0,
+    page_path       TEXT    DEFAULT NULL,
+
     status          TEXT    NOT NULL DEFAULT 'pending',
-    -- 现行：preparing / pending / assigned / uploading / success / failed / oversized
-    -- retrying 仅兼容旧行，调度时当 pending 处理
-    -- oversized 超过 Bot 上限，只在看板停留，不自动分配
-    
-    assigned_bot    TEXT,                         -- 旧列，认领改记 assigned_worker
-    assigned_worker TEXT,                         -- 当前领任务的 worker 名
-    platform        TEXT    NOT NULL DEFAULT 'telegram', -- telegram / gdrive
-    dest_id         TEXT,                         -- 群 id 或 Drive folder id
-    dest_extra      TEXT,                         -- Telegram 话题 id
-    remote_id       TEXT,                         -- 成功后的消息 id 或 Drive file id
+
+    assigned_bot    TEXT,
+    assigned_worker TEXT,
+    platform        TEXT    NOT NULL DEFAULT 'telegram',
+    dest_id         TEXT,
+    dest_extra      TEXT,
+    remote_id       TEXT,
     retry_count     INTEGER NOT NULL DEFAULT 0,
     max_retries     INTEGER NOT NULL DEFAULT 3,
     after_success   TEXT    NOT NULL DEFAULT 'keep',
     error_msg       TEXT,
-    parent_id       INTEGER,
+    parent_id       BIGINT,
     part_index      INTEGER,
     part_count      INTEGER,
     slice_parts     INTEGER,
     claim_token     TEXT,
     slice_phase     TEXT,
-    source_born_at  REAL,                         -- 文件落盘时间；读不到时是哨兵，升序靠后
-    natural_key     TEXT,                         -- 路径自然序的补零键
-    source_mtime    REAL,                         -- 入库时的 mtime；旧行是 NULL，只按大小认同一文件
-    
-    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    assigned_at     DATETIME,
-    started_at      DATETIME,
-    finished_at     DATETIME,
+    source_born_at  DOUBLE PRECISION,
+    natural_key     TEXT,
+    source_mtime    DOUBLE PRECISION,
+
+    created_at      TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    assigned_at     TEXT,
+    started_at      TEXT,
+    finished_at     TEXT,
     deleted         INTEGER NOT NULL DEFAULT 0,
-    
+
     CHECK(status IN ('preparing','pending','assigned','uploading','success','failed','retrying','oversized'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_status          ON upload_tasks(status);
-CREATE INDEX IF NOT EXISTS idx_status_size     ON upload_tasks(status, file_size);
-CREATE INDEX IF NOT EXISTS idx_assigned_bot    ON upload_tasks(assigned_bot);
-CREATE INDEX IF NOT EXISTS idx_assigned_status ON upload_tasks(assigned_bot, status);
-CREATE INDEX IF NOT EXISTS idx_file_path_status ON upload_tasks(file_path, status);
-CREATE INDEX IF NOT EXISTS idx_started_at      ON upload_tasks(started_at);
--- parent_id 的索引不能写在这里。旧库还没有这一列，CREATE INDEX 会在 ALTER 之前失败。
--- 列补上、表重建之后，由 _UPLOAD_TASK_INDEXES 再建。
+CREATE INDEX IF NOT EXISTS idx_status             ON upload_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_node_status        ON upload_tasks(node_id, status);
+CREATE INDEX IF NOT EXISTS idx_status_size        ON upload_tasks(status, file_size);
+CREATE INDEX IF NOT EXISTS idx_assigned_bot       ON upload_tasks(assigned_bot);
+CREATE INDEX IF NOT EXISTS idx_assigned_status    ON upload_tasks(assigned_bot, status);
+CREATE INDEX IF NOT EXISTS idx_assigned_worker_status ON upload_tasks(node_id, assigned_worker, status);
+CREATE INDEX IF NOT EXISTS idx_file_path_status   ON upload_tasks(node_id, file_path, status);
+CREATE INDEX IF NOT EXISTS idx_started_at         ON upload_tasks(started_at);
+CREATE INDEX IF NOT EXISTS idx_finished_at        ON upload_tasks(finished_at);
+CREATE INDEX IF NOT EXISTS idx_parent_id          ON upload_tasks(parent_id);
 
 CREATE TABLE IF NOT EXISTS upload_slices (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    parent_id     INTEGER NOT NULL,
+    id            BIGSERIAL PRIMARY KEY,
+    node_id       TEXT    NOT NULL DEFAULT 'default',
+    parent_id     BIGINT  NOT NULL,
     part_index    INTEGER NOT NULL,
     part_count    INTEGER NOT NULL,
     segment_path  TEXT    NOT NULL,
-    segment_size  INTEGER NOT NULL DEFAULT 0,
-    child_task_id INTEGER,
+    segment_size  BIGINT  NOT NULL DEFAULT 0,
+    child_task_id BIGINT,
     status        TEXT    NOT NULL DEFAULT 'planned',
     UNIQUE(parent_id, part_index)
 );
 
 CREATE INDEX IF NOT EXISTS idx_upload_slices_parent ON upload_slices(parent_id);
-CREATE INDEX IF NOT EXISTS idx_upload_slices_child ON upload_slices(child_task_id);
+CREATE INDEX IF NOT EXISTS idx_upload_slices_child  ON upload_slices(child_task_id);
+CREATE INDEX IF NOT EXISTS idx_upload_slices_node   ON upload_slices(node_id, status);
 
 CREATE TABLE IF NOT EXISTS chat_topic (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id     INTEGER NOT NULL,
-    topic_id    INTEGER NOT NULL,
+    id          BIGSERIAL PRIMARY KEY,
+    chat_id     BIGINT  NOT NULL,
+    topic_id    BIGINT  NOT NULL,
     topic_path  TEXT    NOT NULL,
-    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    created_at  TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    updated_at  TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
     UNIQUE(chat_id, topic_path)
 );
 
@@ -103,25 +102,29 @@ CREATE INDEX IF NOT EXISTS idx_chat_topic_chat_path
     ON chat_topic(chat_id, topic_path);
 
 CREATE TABLE IF NOT EXISTS unmatched_files (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_path     TEXT    NOT NULL UNIQUE,
+    id            BIGSERIAL PRIMARY KEY,
+    node_id       TEXT    NOT NULL DEFAULT 'default',
+    file_path     TEXT    NOT NULL,
     file_name     TEXT    NOT NULL,
     folder_name   TEXT,
-    file_size     INTEGER NOT NULL DEFAULT 0,
-    discovered_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    file_size     BIGINT  NOT NULL DEFAULT 0,
+    discovered_at TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    UNIQUE(node_id, file_path)
 );
 
+CREATE INDEX IF NOT EXISTS idx_unmatched_node ON unmatched_files(node_id);
+
 CREATE TABLE IF NOT EXISTS telegram_channels (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           BIGSERIAL PRIMARY KEY,
     account_name TEXT    NOT NULL,
-    chat_id      INTEGER NOT NULL,
+    chat_id      BIGINT  NOT NULL,
     title        TEXT    NOT NULL DEFAULT '',
     type         TEXT    NOT NULL DEFAULT 'group',
     username     TEXT    NOT NULL DEFAULT '',
     is_active    INTEGER NOT NULL DEFAULT 1,
     forum        INTEGER NOT NULL DEFAULT 0,
-    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
-    synced_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    synced_at    TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
     UNIQUE(account_name, chat_id)
 );
 
@@ -129,13 +132,13 @@ CREATE INDEX IF NOT EXISTS idx_telegram_channels_active
     ON telegram_channels(account_name, is_active);
 
 CREATE TABLE IF NOT EXISTS telegram_topics (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           BIGSERIAL PRIMARY KEY,
     account_name TEXT    NOT NULL DEFAULT '',
-    chat_id      INTEGER NOT NULL,
-    topic_id     INTEGER NOT NULL,
+    chat_id      BIGINT  NOT NULL,
+    topic_id     BIGINT  NOT NULL,
     title        TEXT    NOT NULL DEFAULT '',
     is_active    INTEGER NOT NULL DEFAULT 1,
-    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
     UNIQUE(chat_id, topic_id)
 );
 
@@ -144,107 +147,111 @@ CREATE INDEX IF NOT EXISTS idx_telegram_topics_chat
 
 CREATE TABLE IF NOT EXISTS admin_users (
     id                   INTEGER PRIMARY KEY CHECK (id = 1),
-    username             TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    username             TEXT    NOT NULL UNIQUE,
     password_hash        TEXT    NOT NULL,
     must_change_password INTEGER NOT NULL DEFAULT 1,
-    created_at           DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at           DATETIME
+    created_at           TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    updated_at           TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_username_lower
+    ON admin_users(LOWER(username));
 
 CREATE TABLE IF NOT EXISTS admin_sessions (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           BIGSERIAL PRIMARY KEY,
     user_id      INTEGER NOT NULL REFERENCES admin_users(id),
     token_hash   TEXT    NOT NULL UNIQUE,
-    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
-    expires_at   DATETIME NOT NULL,
-    last_seen_at DATETIME,
-    ip           TEXT,
-    user_agent   TEXT
+    created_at   TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    expires_at   TEXT NOT NULL,
+    last_seen_at TEXT,
+    ip           TEXT DEFAULT '',
+    user_agent   TEXT DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+    ON admin_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS shared_settings (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    revision     BIGINT  NOT NULL DEFAULT 1,
+    toml_content TEXT    NOT NULL,
+    updated_by   TEXT    NOT NULL DEFAULT '',
+    updated_at   TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE TABLE IF NOT EXISTS uploader_nodes (
+    node_id      TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
 """
 
-_UPLOAD_TASK_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_status ON upload_tasks(status)",
-    "CREATE INDEX IF NOT EXISTS idx_status_size ON upload_tasks(status, file_size)",
-    "CREATE INDEX IF NOT EXISTS idx_assigned_bot ON upload_tasks(assigned_bot)",
-    "CREATE INDEX IF NOT EXISTS idx_assigned_status ON upload_tasks(assigned_bot, status)",
-    "CREATE INDEX IF NOT EXISTS idx_file_path_status ON upload_tasks(file_path, status)",
-    "CREATE INDEX IF NOT EXISTS idx_started_at ON upload_tasks(started_at)",
-    "CREATE INDEX IF NOT EXISTS idx_status_platform ON upload_tasks(status, platform)",
-    "CREATE INDEX IF NOT EXISTS idx_upload_tasks_parent ON upload_tasks(parent_id)",
-    "CREATE INDEX IF NOT EXISTS idx_status_finished ON upload_tasks(status, finished_at)",
-    "CREATE INDEX IF NOT EXISTS idx_status_natural ON upload_tasks(status, natural_key)",
-    "CREATE INDEX IF NOT EXISTS idx_status_born ON upload_tasks(status, source_born_at)",
-    "CREATE INDEX IF NOT EXISTS idx_assigned_worker_status ON upload_tasks(assigned_worker, status)",
-)
+
+def _auto_import_enabled() -> bool:
+    raw = (os.getenv("AUTO_IMPORT_SQLITE") or "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
-def _fresh_upload_tasks_sql(table_name: str = "upload_tasks") -> str:
-    """从当前 SCHEMA 取出建表语句。旧库的 sqlite_master 不含 ALTER 补上的列。"""
-    start = SCHEMA.index("CREATE TABLE IF NOT EXISTS upload_tasks")
-    end = SCHEMA.index("CREATE INDEX IF NOT EXISTS idx_status")
-    statement = SCHEMA[start:end].strip()
-    if statement.endswith(";"):
-        statement = statement[:-1].strip()
-    statement = statement.replace("CREATE TABLE IF NOT EXISTS upload_tasks", f"CREATE TABLE {table_name}", 1)
-    return statement
-
-
-async def init_db() -> None:
-    await open_pool()
-    async with get_db() as db:
+async def init_db(db_path: str | Path | None = None, *, auto_import_legacy: bool = True) -> None:
+    """初始化 PostgreSQL 表结构与向前兼容补列，并在首次升级时自动迁入老 app.db。"""
+    await open_pool(db_path)
+    async with get_db(db_path) as db:
         await db.executescript(SCHEMA)
-        await _ensure_column(
-            db,
-            "upload_tasks",
-            "after_success",
-            "TEXT NOT NULL DEFAULT 'keep'",
-        )
-        await _ensure_column(db, "upload_tasks", "assigned_worker", "TEXT")
-        await _ensure_column(db, "upload_tasks", "platform", "TEXT NOT NULL DEFAULT 'telegram'")
-        await _ensure_column(db, "upload_tasks", "dest_id", "TEXT")
-        await _ensure_column(db, "upload_tasks", "dest_extra", "TEXT")
-        await _ensure_column(db, "upload_tasks", "remote_id", "TEXT")
-        await _ensure_column(db, "upload_tasks", "parent_id", "INTEGER")
-        await _ensure_column(db, "upload_tasks", "part_index", "INTEGER")
-        await _ensure_column(db, "upload_tasks", "part_count", "INTEGER")
-        await _ensure_column(db, "upload_tasks", "slice_parts", "INTEGER")
-        await _ensure_column(db, "upload_tasks", "claim_token", "TEXT")
-        await _ensure_column(db, "upload_tasks", "slice_phase", "TEXT")
-        await _ensure_column(db, "upload_tasks", "source_born_at", "REAL")
-        await _ensure_column(db, "upload_tasks", "natural_key", "TEXT")
-        await _ensure_column(db, "upload_tasks", "source_mtime", "REAL")
-        await _ensure_column(db, "telegram_channels", "forum", "INTEGER NOT NULL DEFAULT 0")
-        await _backfill_slice_phase(db)
+        # 向前兼容已建 PG 库补列
+        await db.execute("ALTER TABLE upload_tasks ADD COLUMN IF NOT EXISTS node_id TEXT NOT NULL DEFAULT 'default'")
+        await db.execute("ALTER TABLE upload_slices ADD COLUMN IF NOT EXISTS node_id TEXT NOT NULL DEFAULT 'default'")
+        await db.execute("ALTER TABLE unmatched_files ADD COLUMN IF NOT EXISTS node_id TEXT NOT NULL DEFAULT 'default'")
         await _backfill_schedule_keys(db)
         await _backfill_destination_columns(db)
-        await _allow_oversized_status(db)
-        await _ensure_upload_task_indexes(db)
         await _park_existing_oversized(db)
         await db.commit()
-    logger.info("数据库初始化完成")
+
+    if auto_import_legacy and _auto_import_enabled():
+        legacy_path = Path((os.getenv("LEGACY_SQLITE_PATH") or "").strip() or DATABASE_PATH)
+        if legacy_path.is_file():
+            from .migration import import_legacy_sqlite_to_pg
+
+            try:
+                stats = await import_legacy_sqlite_to_pg(
+                    legacy_path,
+                    default_node_id=get_node_id(),
+                )
+                if any(v > 0 for k, v in stats.items() if k.endswith("_imported")):
+                    logger.info("已自动迁入老版 SQLite 数据到 PostgreSQL: %s", stats)
+            except Exception:
+                logger.warning("自动迁入老版 SQLite 失败（不影响主服务运行）", exc_info=True)
+
+    logger.info("PostgreSQL 数据库初始化完成 (node_id=%s)", get_node_id())
 
 
-async def _backfill_slice_phase(db) -> None:
-    """旧的过大行只在说明文字里记阶段。补到 slice_phase，之后认领不再解析中文。"""
-    from ..domain.slices import slice_phase
-
-    async with db.execute("PRAGMA table_info(upload_tasks)") as cursor:
-        names = {row[1] for row in await cursor.fetchall()}
-    if "slice_phase" not in names:
-        return
-    async with db.execute(
-        """SELECT id, error_msg FROM upload_tasks
-           WHERE status = 'oversized' AND (slice_phase IS NULL OR TRIM(slice_phase) = '')"""
-    ) as cursor:
-        rows = await cursor.fetchall()
-    for row in rows:
+async def register_node_heartbeat(node_id: str, display_name: str = "") -> None:
+    """登记/刷新当前上传节点的存在感，供看板节点筛选下拉框展示人类可读名称。"""
+    async with get_db() as db:
         await db.execute(
-            "UPDATE upload_tasks SET slice_phase = ? WHERE id = ?",
-            (slice_phase(row[1]), int(row[0])),
+            """INSERT INTO uploader_nodes (node_id, display_name, last_seen_at)
+               VALUES (?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(node_id) DO UPDATE SET
+                   display_name = EXCLUDED.display_name,
+                   last_seen_at = CURRENT_TIMESTAMP""",
+            (node_id, display_name or node_id),
         )
+        await db.commit()
+
+
+async def list_registered_nodes() -> list[dict]:
+    async with get_db() as db:
+        async with db.execute(
+            "SELECT node_id, display_name, last_seen_at FROM uploader_nodes ORDER BY node_id"
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "node_id": str(r[0]),
+                    "display_name": str(r[1] or r[0]),
+                    "last_seen_at": str(r[2] or ""),
+                }
+                for r in rows
+            ]
 
 
 async def _backfill_schedule_keys(db) -> None:
@@ -293,82 +300,6 @@ async def _backfill_schedule_keys(db) -> None:
             "UPDATE upload_tasks SET natural_key = ?, source_born_at = ? WHERE id = ?",
             (key, born, int(row_id)),
         )
-
-
-async def _ensure_column(db, table: str, column: str, ddl: str) -> None:
-    async with db.execute(f"PRAGMA table_info({table})") as cursor:
-        names = {row[1] for row in await cursor.fetchall()}
-    if column not in names:
-        await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-        logger.info("已为 %s 增加列 %s", table, column)
-
-
-async def _allow_oversized_status(db) -> None:
-    """旧库的 CHECK 没有 oversized。ALTER 改不了 CHECK，只能重建表。
-
-    先写入 upload_tasks_new，复制成功后再丢掉旧表。中途失败时旧表还在。
-    """
-    async with db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'upload_tasks_new'"
-    ) as cursor:
-        has_new = await cursor.fetchone() is not None
-    async with db.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'upload_tasks'"
-    ) as cursor:
-        current = await cursor.fetchone()
-
-    if has_new and current is None:
-        await db.execute("ALTER TABLE upload_tasks_new RENAME TO upload_tasks")
-        await _sync_upload_tasks_sequence(db)
-        logger.info("已接上中断的 upload_tasks 重建")
-        return
-    if has_new and current is not None:
-        await db.execute("DROP TABLE upload_tasks_new")
-
-    if current is None:
-        return
-    ddl = current[0] or ""
-    if "oversized" in ddl:
-        return
-
-    logger.info("重建 upload_tasks，允许 oversized 状态")
-    await db.execute(_fresh_upload_tasks_sql("upload_tasks_new"))
-    async with db.execute("PRAGMA table_info(upload_tasks)") as cursor:
-        legacy_cols = [item[1] for item in await cursor.fetchall()]
-    async with db.execute("PRAGMA table_info(upload_tasks_new)") as cursor:
-        new_cols = [item[1] for item in await cursor.fetchall()]
-    shared = [name for name in new_cols if name in set(legacy_cols)]
-    if not shared:
-        raise RuntimeError("重建 upload_tasks 失败：没有可复制的列")
-    columns = ", ".join(shared)
-    await db.execute(
-        f"INSERT INTO upload_tasks_new ({columns}) SELECT {columns} FROM upload_tasks"
-    )
-    await db.execute("DROP TABLE upload_tasks")
-    await db.execute("ALTER TABLE upload_tasks_new RENAME TO upload_tasks")
-    await _sync_upload_tasks_sequence(db)
-
-
-async def _ensure_upload_task_indexes(db) -> None:
-    for statement in _UPLOAD_TASK_INDEXES:
-        await db.execute(statement)
-    await db.execute("CREATE INDEX IF NOT EXISTS idx_upload_slices_child ON upload_slices(child_task_id)")
-
-
-async def _sync_upload_tasks_sequence(db) -> None:
-    """重建后按现有最大 id 对齐自增，避免下一条任务撞主键。"""
-    async with db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
-    ) as cursor:
-        if await cursor.fetchone() is None:
-            return
-    await db.execute(
-        "DELETE FROM sqlite_sequence WHERE name IN ('upload_tasks', 'upload_tasks_new', 'upload_tasks_legacy')"
-    )
-    await db.execute(
-        """INSERT INTO sqlite_sequence (name, seq)
-           SELECT 'upload_tasks', COALESCE(MAX(id), 0) FROM upload_tasks"""
-    )
 
 
 async def _park_existing_oversized(db) -> int:
@@ -424,4 +355,3 @@ async def _backfill_destination_columns(db) -> None:
            SET assigned_worker = assigned_bot
            WHERE (assigned_worker IS NULL OR assigned_worker = '') AND assigned_bot IS NOT NULL"""
     )
-    

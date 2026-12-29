@@ -34,7 +34,7 @@ class TelegramChannelCache:
             async with db.execute(
                 """SELECT account_name, chat_id, title, type, username, is_active, forum
                    FROM telegram_channels
-                   ORDER BY title COLLATE NOCASE, chat_id"""
+                   ORDER BY LOWER(title), chat_id"""
             ) as cursor:
                 rows = await cursor.fetchall()
         self._items.clear()

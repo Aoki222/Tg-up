@@ -11,6 +11,7 @@ sessions 目录只提供路径，里面的 *.session 由 SessionPool 运行中�
 """
 
 import os
+import secrets
 import threading
 from pathlib import Path
 
@@ -20,10 +21,43 @@ BASE_DIR = Path(__file__).parent.resolve()
 PROJECT_DIR = BASE_DIR.parent
 SESSION_DIR = PROJECT_DIR / "sessions"
 DATABASE_PATH = PROJECT_DIR / "data" / "app.db"
+NODE_ID_FILE = PROJECT_DIR / "data" / "node_id"
 PAGE_DIR = PROJECT_DIR / "page"
 
 ENV_PATH = PROJECT_DIR / ".env"
 load_dotenv(ENV_PATH)
+
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+NODE_DISPLAY_NAME = (os.getenv("NODE_DISPLAY_NAME") or "").strip()
+
+_cached_node_id: str | None = None
+
+
+def get_node_id() -> str:
+    """返回当前 VPS 节点唯一 ID：环境变量 NODE_ID 优先，否则首次自动生成并固化在 data/node_id。"""
+    global _cached_node_id
+    env_id = (os.getenv("NODE_ID") or "").strip()
+    if env_id:
+        return env_id
+    if _cached_node_id:
+        return _cached_node_id
+    if NODE_ID_FILE.is_file():
+        saved = NODE_ID_FILE.read_text(encoding="utf-8").strip()
+        if saved:
+            _cached_node_id = saved
+            return saved
+    generated = f"node-{secrets.token_hex(4)}"
+    try:
+        NODE_ID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        NODE_ID_FILE.write_text(generated, encoding="utf-8")
+    except OSError:
+        pass
+    _cached_node_id = generated
+    return generated
+
+
+def get_node_display_name() -> str:
+    return (os.getenv("NODE_DISPLAY_NAME") or "").strip() or get_node_id()
 
 
 def get_required_env(name: str) -> str:

@@ -48,6 +48,7 @@ export type BoardStatus =
 /** GET /api/tasks 返回的看板行，上传中会叠 ProgressHub 的字节与速度 */
 export interface BoardTask {
   id: number;
+  node_id?: string | null;
   file_name: string;
   file_size: number;
   folder_name: string | null;

@@ -60,7 +60,7 @@ async def test_backfill_legacy_row_and_claim_writes_both_workers(tmp_path: Path)
             )
             await _backfill_destination_columns(database)
             await database.commit()
-        repo = TaskRepository()
+        repo = TaskRepository(node_id="default")
         row = await repo.get_task_by_id(1)
         assert row is not None
         assert row["platform"] == "telegram"

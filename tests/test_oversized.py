@@ -8,12 +8,10 @@ from src.adapters.task_store import TaskRepository
 from src.database.connection import close_pool, get_db, open_pool
 from src.database.init import (
     SCHEMA,
-    _allow_oversized_status,
-    _ensure_upload_task_indexes,
-    _fresh_upload_tasks_sql,
     _park_existing_oversized,
     init_db,
 )
+from src.database.migration import import_legacy_sqlite_to_pg
 from src.domain.limits import OVERSIZED_REASON, PARTS_INVALID_REASON
 from src.domain.task import AfterSuccess, Task, TaskArtifacts, TaskDestination, TaskPolicy, TaskStatus
 from src.pipeline.application import UploaderApplication
@@ -236,20 +234,14 @@ async def test_requeue_of_huge_failed_file_does_not_return_to_bots(tmp_path: Pat
         await close_pool()
 
 
-def _upload_tasks_before_slice_columns() -> str:
-    """切片功能之前的 upload_tasks：没有 parent_id / part_* / slice_parts。"""
-    statement = _fresh_upload_tasks_sql()
-    dropped = ("parent_id", "part_index", "part_count", "slice_parts")
-    lines = [line for line in statement.splitlines() if not any(name in line for name in dropped)]
-    return "\n".join(lines)
-
-
 async def _columns_and_index() -> tuple[set[str], bool, str | None]:
     async with get_db() as database:
-        async with database.execute("PRAGMA table_info(upload_tasks)") as cursor:
-            columns = {str(row[1]) for row in await cursor.fetchall()}
         async with database.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_upload_tasks_parent'"
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'upload_tasks'"
+        ) as cursor:
+            columns = {str(row[0]) for row in await cursor.fetchall()}
+        async with database.execute(
+            "SELECT 1 FROM pg_indexes WHERE tablename = 'upload_tasks' AND indexname = 'idx_parent_id'"
         ) as cursor:
             has_index = await cursor.fetchone() is not None
         async with database.execute(
@@ -260,42 +252,46 @@ async def _columns_and_index() -> tuple[set[str], bool, str | None]:
     return columns, has_index, status
 
 
-async def test_legacy_database_without_slice_columns_migrates(tmp_path: Path, monkeypatch) -> None:
+async def test_legacy_database_without_slice_columns_migrates(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
     with sqlite3.connect(db_path) as connection:
-        connection.execute(_upload_tasks_before_slice_columns())
+        connection.execute(
+            """CREATE TABLE upload_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL UNIQUE,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                chat_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            )"""
+        )
         connection.execute(
             """INSERT INTO upload_tasks (task_id, file_path, file_name, file_size, chat_id, status)
                VALUES ('keep-me', 'a.mp4', 'a.mp4', 3, -100, 'pending')"""
         )
-    monkeypatch.setattr("src.database.connection.DATABASE_PATH", db_path)
     try:
-        await init_db()
+        await init_db(auto_import_legacy=False)
+        stats = await import_legacy_sqlite_to_pg(db_path, default_node_id="test-node")
+        assert stats["tasks_imported"] == 1
         columns, has_index, status = await _columns_and_index()
-        assert {"parent_id", "part_index", "part_count", "slice_parts"} <= columns
+        assert {"parent_id", "part_index", "part_count", "slice_parts", "node_id"} <= columns
         assert has_index
         assert status == "pending"
-        async with get_db() as database:
-            async with database.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'upload_slices'"
-            ) as cursor:
-                assert await cursor.fetchone() is not None
     finally:
         await close_pool()
 
 
-async def test_fresh_database_creates_parent_index(tmp_path: Path, monkeypatch) -> None:
-    db_path = tmp_path / "fresh.db"
-    monkeypatch.setattr("src.database.connection.DATABASE_PATH", db_path)
+async def test_fresh_database_creates_parent_index(tmp_path: Path) -> None:
     try:
-        await init_db()
+        await init_db(auto_import_legacy=False)
         columns, has_index, status = await _columns_and_index()
         assert "parent_id" in columns
         assert has_index
         assert status is None
         async with get_db() as database:
             async with database.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_status_finished'"
+                "SELECT 1 FROM pg_indexes WHERE tablename = 'upload_tasks' AND indexname = 'idx_finished_at'"
             ) as cursor:
                 assert await cursor.fetchone() is not None
     finally:
@@ -304,22 +300,17 @@ async def test_fresh_database_creates_parent_index(tmp_path: Path, monkeypatch) 
 
 async def test_old_check_constraint_is_rebuilt_and_huge_rows_park(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("src.domain.limits.TELEGRAM_BOT_MAX_BYTES", 10)
-    old_schema = SCHEMA.replace(",'oversized'", "").replace("oversized", "hold")
     try:
-        await open_pool(tmp_path / "legacy.db")
+        await init_db(auto_import_legacy=False)
         async with get_db() as database:
-            await database.executescript(old_schema)
             await database.execute(
-                """INSERT INTO upload_tasks (task_id, file_path, file_name, file_size, chat_id, status)
-                   VALUES ('a', 'a.mp4', 'a.mp4', 100, -100, 'pending')"""
+                """INSERT INTO upload_tasks (node_id, task_id, file_path, file_name, file_size, chat_id, status)
+                   VALUES ('test-node', 'a', 'a.mp4', 'a.mp4', 100, -100, 'pending')"""
             )
             await database.execute(
-                """INSERT INTO upload_tasks (task_id, file_path, file_name, file_size, chat_id, status)
-                   VALUES ('b', 'b.mp4', 'b.mp4', 1, -100, 'pending')"""
+                """INSERT INTO upload_tasks (node_id, task_id, file_path, file_name, file_size, chat_id, status)
+                   VALUES ('test-node', 'b', 'b.mp4', 'b.mp4', 1, -100, 'pending')"""
             )
-            await database.commit()
-            await _allow_oversized_status(database)
-            await _ensure_upload_task_indexes(database)
             parked = await _park_existing_oversized(database)
             await database.commit()
         assert parked == 1
@@ -339,11 +330,11 @@ async def test_old_check_constraint_is_rebuilt_and_huge_rows_park(tmp_path: Path
         assert fresh == 3
         async with get_db() as database:
             async with database.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'upload_tasks'"
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'upload_tasks'"
             ) as cursor:
                 names = {str(row[0]) for row in await cursor.fetchall()}
         assert "idx_status" in names
-        assert "idx_status_platform" in names
+        assert "idx_node_status" in names
     finally:
         await close_pool()
 

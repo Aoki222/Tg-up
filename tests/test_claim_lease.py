@@ -1,5 +1,6 @@
 """上传租约：超时回收之后，旧 Worker 不能把成功或失败写回去。"""
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from src.adapters.task_store import TaskRepository
@@ -35,10 +36,11 @@ async def test_stale_lease_cannot_overwrite_recovered_task(tmp_path: Path) -> No
         token = await repo.claim_task(task_id, "bot")
         assert token
         assert await repo.mark_task_uploading(task_id, claim_token=token) is True
+        stale_time = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
         async with get_db() as database:
             await database.execute(
-                "UPDATE upload_tasks SET started_at = datetime('now', '-3 hours') WHERE id = ?",
-                (task_id,),
+                "UPDATE upload_tasks SET started_at = ? WHERE id = ?",
+                (stale_time, task_id),
             )
             await database.commit()
 

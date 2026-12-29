@@ -25,6 +25,7 @@ def _board_item(row: dict, progress: UploadProgress | None) -> dict:
         status = "pending"
     item = {
         "id": int(row["id"]),
+        "node_id": row.get("node_id"),
         "file_name": row.get("file_name") or "",
         "file_size": int(row.get("file_size") or 0),
         "folder_name": row.get("folder_name"),

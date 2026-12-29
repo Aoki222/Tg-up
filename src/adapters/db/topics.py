@@ -41,7 +41,7 @@ async def list_topics(chat_id: int) -> list[dict]:
         async with database.execute(
             """SELECT topic_id, title FROM telegram_topics
                WHERE chat_id = ? AND is_active = 1
-               ORDER BY title COLLATE NOCASE, topic_id""",
+               ORDER BY LOWER(title), topic_id""",
             (chat_id,),
         ) as cursor:
             return [

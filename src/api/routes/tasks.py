@@ -9,6 +9,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ...adapters.progress import ProgressHub
+from ...config import get_node_id
+from ...database.init import list_registered_nodes
 from ...domain.slices import MSG_TOO_DENSE, minimum_slice_parts
 from ..app_auth import require_token
 from ..models import FailedIdsBody, OversizedIdsBody, SliceBody
@@ -70,13 +72,19 @@ def register(app: FastAPI) -> None:
             "skipped": skipped,
         }
 
+    # 已登记的多 VPS 节点名单（供看板按节点或全集群筛选）。
+    @app.get("/api/nodes")
+    async def list_nodes() -> dict:
+        nodes = await list_registered_nodes()
+        return {"current_node_id": get_node_id(), "nodes": nodes}
+
     # 没有命中路由、因此没有进入上传队列的文件。
     @app.get("/api/unmatched")
-    async def list_unmatched() -> dict:
+    async def list_unmatched(node_id: str | None = None) -> dict:
         repo = app.state.task_repository
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
-        rows = await repo.list_unmatched()
+        rows = await repo.list_unmatched(node_id=node_id)
         return {"items": rows, "count": len(rows)}
 
     # 上传成功的分页列表。条件和顶部今日/累计数字一致。
@@ -85,13 +93,16 @@ def register(app: FastAPI) -> None:
         scope: str = Query(default="all"),
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=100),
+        node_id: str | None = None,
     ) -> dict:
         repo = app.state.task_repository
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
         if scope not in {"today", "all"}:
             raise HTTPException(status_code=400, detail="scope 只能是 today 或 all")
-        rows, total = await repo.list_success_page(scope=scope, page=page, page_size=page_size)
+        rows, total = await repo.list_success_page(
+            scope=scope, page=page, page_size=page_size, node_id=node_id
+        )
         hub = app.state.settings_hub
         settings = hub.get() if hub is not None else None
         items = []
@@ -110,6 +121,7 @@ def register(app: FastAPI) -> None:
             items.append(
                 {
                     "id": int(row["id"]),
+                    "node_id": row.get("node_id"),
                     "file_name": row.get("file_name") or "",
                     "file_size": int(row.get("file_size") or 0),
                     "folder_name": row.get("folder_name"),
@@ -130,11 +142,13 @@ def register(app: FastAPI) -> None:
         token, expires_in = tickets.issue()
         return {"ticket": token, "expires_in": expires_in}
 
-    async def _status_page(status: str, page: int, page_size: int) -> dict:
+    async def _status_page(
+        status: str, page: int, page_size: int, node_id: str | None = None
+    ) -> dict:
         repo = app.state.task_repository
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
-        rows, total = await repo.list_status_page(status, page, page_size)
+        rows, total = await repo.list_status_page(status, page, page_size, node_id=node_id)
         return publish(
             StatusPageModel,
             {
@@ -149,26 +163,28 @@ def register(app: FastAPI) -> None:
     async def list_failed_page(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=100),
+        node_id: str | None = None,
     ) -> dict:
-        return await _status_page("failed", page, page_size)
+        return await _status_page("failed", page, page_size, node_id=node_id)
 
     @app.get("/api/tasks/oversized")
     async def list_oversized_page(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=100),
+        node_id: str | None = None,
     ) -> dict:
-        return await _status_page("oversized", page, page_size)
+        return await _status_page("oversized", page, page_size, node_id=node_id)
 
-    # 看板快照：进行中的任务。失败和过大走分页接口。上传中的行叠上实时进度。
+    # 看板快照：进行中的任务。支持 ?node_id=all 查看全集群汇总。
     @app.get("/api/tasks")
-    async def list_tasks() -> dict:
-        """看板快照：SQLite 任务行叠上 ProgressHub 的实时字节/速度。"""
+    async def list_tasks(node_id: str | None = None) -> dict:
+        """看板快照：PostgreSQL 任务行叠上 ProgressHub 的实时字节/速度。"""
         repo = app.state.task_repository
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
         hub: ProgressHub = app.state.progress_hub
-        rows = await repo.list_board_tasks()
-        counts = await repo.count_board_statuses()
+        rows = await repo.list_board_tasks(node_id=node_id)
+        counts = await repo.count_board_statuses(node_id=node_id)
         latest = {item.task_id: item for item in hub.snapshot()}
         items = [_board_item(row, latest.get(int(row["id"]))) for row in rows]
         return publish(BoardSnapshotModel, {"items": items, "counts": counts})

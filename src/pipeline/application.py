@@ -43,6 +43,7 @@ def _session_kind(session_dir, name: str) -> str:
     if name.startswith("user_"):
         return "user"
     return "unknown"
+from ..adapters.db.shared_settings import bootstrap_shared_settings, sync_hub_from_pg_if_newer
 from ..adapters.sessions import SessionPool
 from ..adapters.telegram.chats import resolve_chat_title
 from ..adapters.telegram.topic_admin import TopicAdmin
@@ -51,9 +52,18 @@ from ..adapters.task_store import TaskRepository
 from ..adapters.telegram_transport import FAST_UPLOAD_WORKERS, TelegramTransport
 from ..api.app import create_api
 from ..api.workers import snapshot_workers
-from ..config import API_HOST, API_PORT, PROJECT_DIR, SESSION_DIR, TELEGRAM_PROXY, TRUST_PROXY
+from ..config import (
+    API_HOST,
+    API_PORT,
+    PROJECT_DIR,
+    SESSION_DIR,
+    TELEGRAM_PROXY,
+    TRUST_PROXY,
+    get_node_display_name,
+    get_node_id,
+)
 from ..database.connection import close_pool
-from ..database.init import init_db
+from ..database.init import init_db, register_node_heartbeat
 from ..domain.settings_hub import SettingsHub, ensure_upload_config
 from ..domain.telegram_credentials import TelegramCredentials, load_telegram_credentials
 from ..domain.slices import phase_blocks_user
@@ -153,10 +163,12 @@ class UploaderApplication:
             )
         self._install_stop_signals()
         await init_db()
+        await register_node_heartbeat(get_node_id(), get_node_display_name())
         from ..adapters.admin_auth import ensure_initial_admin
         await ensure_initial_admin()
         await self._channel_cache.load_from_db()
         settings_hub = SettingsHub(ensure_upload_config(PROJECT_DIR), PROJECT_DIR)
+        await bootstrap_shared_settings(settings_hub, get_node_id())
         self._settings_hub = settings_hub
         settings = settings_hub.get()
         repository = TaskRepository()
@@ -278,9 +290,18 @@ class UploaderApplication:
         repository: TaskRepository,
         after_upload: ConfigurableAfterUpload,
     ) -> None:
-        """定期热加载配置并同步 session；它连接文件系统变化、SessionPool 和 Scheduler。"""
+        """定期热加载配置（含 PG 多机共享策略同步）并同步 session。"""
+        tick = 0
         try:
             while not self._stop.is_set():
+                tick += 1
+                if tick % 5 == 0:
+                    await sync_hub_from_pg_if_newer(settings_hub)
+                if tick % 30 == 0:
+                    try:
+                        await register_node_heartbeat(get_node_id(), get_node_display_name())
+                    except Exception:
+                        logger.debug("刷新节点心跳失败", exc_info=True)
                 settings_hub.reload_if_changed()
                 await self._sync_watch_paths()
                 await self._sync_sessions(

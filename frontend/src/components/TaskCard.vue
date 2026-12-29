@@ -117,6 +117,9 @@ function speedLabel(item: BoardTask): string {
           <label v-if="selectable" class="pick" @click.stop>
             <input type="checkbox" :checked="selected" @change="emit('toggle', task.id)" />
           </label>
+          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" title="VPS 节点">
+            {{ task.node_id }}
+          </span>
           <span v-if="task.assigned_worker" class="worker-chip">
             {{ task.assigned_worker }}
           </span>
@@ -395,6 +398,9 @@ function speedLabel(item: BoardTask): string {
           <label v-if="selectable" class="pick" @click.stop>
             <input type="checkbox" :checked="selected" @change="emit('toggle', task.id)" />
           </label>
+          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" title="VPS 节点">
+            {{ task.node_id }}
+          </span>
           <span v-if="task.assigned_worker" class="worker-chip">
             {{ task.assigned_worker }}
           </span>
