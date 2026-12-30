@@ -83,7 +83,7 @@ def render_upload_toml(payload: dict) -> str:
         f"after_success = {_toml_string(str(payload.get('after_success') or 'keep'))}\n"
         f"auto_slice = {'true' if payload.get('auto_slice') else 'false'}\n"
         f"schedule_order = {_toml_string(canonical_schedule_order(payload.get('schedule_order')))}\n"
-        "concurrency = 1\n"
+        f"concurrency = {_bounded_int(payload.get('concurrency'), 1, 1, 32)}\n"
         f"bot_duty_enabled = {'true' if _as_bool(payload.get('bot_duty_enabled'), False) else 'false'}\n"
         f"bot_duty_active = {_bounded_int(payload.get('bot_duty_active'), 3, 1, 64)}\n"
         f"bot_duty_shift_seconds = {_bounded_int(payload.get('bot_duty_shift_seconds'), 480, 0, 86400)}\n"
@@ -556,7 +556,7 @@ def load_upload_settings(config_path: Path, project_dir: Path) -> UploadSettings
         preview=preview,
         topic_creation_enabled=_as_bool(data.get("topic_creation_enabled"), True),
         after_success=after_success,
-        concurrency=1,
+        concurrency=_bounded_int(data.get("concurrency"), 1, 1, 32),
         max_retries=max(1, int(data.get("max_retries", 3))),
         upload_timeout_seconds=max(1, int(data.get("upload_timeout_seconds", 1200))),
         assigned_timeout_seconds=max(1, int(data.get("assigned_timeout_seconds", 600))),

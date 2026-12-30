@@ -50,6 +50,7 @@ from ..adapters.telegram.topic_admin import TopicAdmin
 from ..adapters.telegram.topic_sync import attach_topic_event_handlers, sync_configured_chat_topics
 from ..adapters.task_store import TaskRepository
 from ..adapters.telegram_transport import FAST_UPLOAD_WORKERS, TelegramTransport
+from ..adapters.go_upload_client import GoEngineManager
 from ..api.app import create_api
 from ..api.workers import snapshot_workers
 from ..config import (
@@ -115,6 +116,7 @@ class UploaderApplication:
         self._channel_cache = TelegramChannelCache()
         self._last_active_routes: set[Path] = set()
         self._scan_tasks: set[asyncio.Task] = set()
+        self._go_engine = GoEngineManager()
 
     def _schedule_scan(self, roots, extensions, label: str) -> None:
         """后台把已有文件喂进入库队列，不阻塞启动或运行循环。"""
@@ -166,6 +168,7 @@ class UploaderApplication:
         await register_node_heartbeat(get_node_id(), get_node_display_name())
         from ..adapters.admin_auth import ensure_initial_admin
         await ensure_initial_admin()
+        await self._go_engine.start()
         await self._channel_cache.load_from_db()
         settings_hub = SettingsHub(ensure_upload_config(PROJECT_DIR), PROJECT_DIR)
         await bootstrap_shared_settings(settings_hub, get_node_id())
@@ -790,6 +793,7 @@ class UploaderApplication:
             self._uvicorn.should_exit = True
         if session_pool is not None:
             await session_pool.disconnect_all()
+        await self._go_engine.stop()
         await close_pool()
         logger.info("资源已释放")
 
