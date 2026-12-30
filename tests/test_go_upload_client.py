@@ -9,6 +9,7 @@ from telethon.tl.types import InputFileBig
 
 from src.adapters.go_upload_client import GoFloodWaitError, extract_session_credentials
 from src.adapters.telegram_transport import TelegramTransport
+from src.domain.engine_tuning import default_engine_tuning, engine_schema_list, normalize_engine_tuning
 from src.domain.settings_hub import SettingsHub, ensure_upload_config
 from src.domain.task import Task, TaskArtifacts, TaskDestination, TaskPolicy
 from src.ports.transport import SendFailed, SendOk, SendRetryLater
@@ -66,7 +67,7 @@ async def test_transport_3_plus_3_go_to_python_fallback_preserves_resume(
     client = _make_fake_client()
     transport = TelegramTransport(client)
 
-    monkeypatch.setattr(transport, "_can_use_go_engine", lambda size, vp: transport._go_failures.get(vp, 0) < 3)
+    monkeypatch.setattr(transport, "_can_use_go_engine", lambda size, vp, tuning=None: transport._go_failures.get(vp, 0) < 3)
     monkeypatch.setattr("src.adapters.telegram_transport.extract_video_attributes", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
         transport,
@@ -77,7 +78,7 @@ async def test_transport_3_plus_3_go_to_python_fallback_preserves_resume(
     go_calls = []
     py_calls = []
 
-    async def fake_go_upload(_client, _path, *, progress_callback=None, max_workers=6, file_id=None, skip_parts=None):
+    async def fake_go_upload(_client, _path, *, progress_callback=None, max_workers=6, file_id=None, skip_parts=None, tuning=None):
         go_calls.append((file_id, set(skip_parts or ())))
         if len(go_calls) == 1:
             raise GoFloodWaitError(
@@ -120,7 +121,7 @@ async def test_transport_exhausts_3_go_and_3_python_marks_manual_failed(
     task, _video = _make_large_task(tmp_path)
     transport = TelegramTransport(_make_fake_client())
 
-    monkeypatch.setattr(transport, "_can_use_go_engine", lambda size, vp: transport._go_failures.get(vp, 0) < 3)
+    monkeypatch.setattr(transport, "_can_use_go_engine", lambda size, vp, tuning=None: transport._go_failures.get(vp, 0) < 3)
     monkeypatch.setattr("src.adapters.telegram_transport.extract_video_attributes", lambda *_args, **_kwargs: [])
 
     go_calls = 0
@@ -158,10 +159,66 @@ def test_settings_hub_allows_concurrency_above_one(tmp_path: Path, monkeypatch: 
     hub = SettingsHub(cfg, project_dir)
     snapshot = hub.public_dict()
     snapshot["concurrency"] = 4
+    snapshot["engine"] = {**default_engine_tuning(), "go_initial_part_interval_ms": 20, "fast_upload_workers": 8}
     hub.save_from_payload(snapshot)
     assert hub.get().concurrency == 4
+    assert hub.get().engine["go_initial_part_interval_ms"] == 20
+    assert hub.get().engine["fast_upload_workers"] == 8
     reloaded = SettingsHub(cfg, project_dir).get()
     assert reloaded.concurrency == 4
+    assert reloaded.engine["go_initial_part_interval_ms"] == 20
+    assert len(hub.public_dict()["engine_schema"]) == 10
+
+
+def test_engine_tuning_clamps_out_of_bounds():
+    normalized = normalize_engine_tuning({
+        "upload_engine": "invalid",
+        "fast_upload_workers": 99,
+        "go_big_file_threshold_mb": 1,
+        "go_initial_part_interval_ms": -5,
+    })
+    assert normalized["upload_engine"] == "go"
+    assert normalized["fast_upload_workers"] == 8
+    assert normalized["go_big_file_threshold_mb"] == 10
+    assert normalized["go_initial_part_interval_ms"] == 0
+    assert len(engine_schema_list()) == 10
+
+
+@pytest.mark.asyncio
+async def test_transport_respects_custom_engine_tuning_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    task, _video = _make_large_task(tmp_path)
+    transport = TelegramTransport(_make_fake_client())
+    monkeypatch.setattr(
+        transport,
+        "_can_use_go_engine",
+        lambda size, vp, tuning=None: transport._go_failures.get(vp, 0) < int((tuning or {}).get("go_upload_attempts", 3)),
+    )
+    monkeypatch.setattr("src.adapters.telegram_transport.extract_video_attributes", lambda *_args, **_kwargs: [])
+
+    go_calls = 0
+    py_calls = 0
+
+    async def fake_go(*_args, **_kwargs):
+        nonlocal go_calls
+        go_calls += 1
+        raise RuntimeError("go err")
+
+    async def fake_py(*_args, **_kwargs):
+        nonlocal py_calls
+        py_calls += 1
+        raise RuntimeError("py err")
+
+    monkeypatch.setattr("src.adapters.telegram_transport.go_upload_file", fake_go)
+    monkeypatch.setattr("src.adapters.telegram_transport.fast_upload_file", fake_py)
+
+    custom = {**default_engine_tuning(), "go_upload_attempts": 2, "py_upload_attempts": 1}
+    res = await transport.send(task, timeout_seconds=60, engine_tuning=custom)
+    assert isinstance(res, SendFailed)
+    assert res.retryable is False
+    assert go_calls == 2
+    assert py_calls == 1
 
 
 async def _async_return(value):

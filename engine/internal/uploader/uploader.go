@@ -41,19 +41,30 @@ var chunkPool = sync.Pool{
 	},
 }
 
+// TuningConfig overrides default pacing & FloodWait thresholds per upload request.
+type TuningConfig struct {
+	GoBigFileThresholdMB    int `json:"go_big_file_threshold_mb,omitempty"`
+	GoInitialPartIntervalMs int `json:"go_initial_part_interval_ms,omitempty"`
+	GoMinPartIntervalMs     int `json:"go_min_part_interval_ms,omitempty"`
+	GoMaxPartIntervalMs     int `json:"go_max_part_interval_ms,omitempty"`
+	GoInlineFloodMaxSeconds int `json:"go_inline_flood_max_seconds,omitempty"`
+	GoInlineFloodMaxEvents  int `json:"go_inline_flood_max_events,omitempty"`
+}
+
 // Request describes a single file upload job sent by Python.
 type Request struct {
-	APIID      int    `json:"api_id"`
-	APIHash    string `json:"api_hash"`
-	AccountKey string `json:"account_key"`
-	DCID       int    `json:"dc_id"`
-	DCIP       string `json:"dc_ip"`
-	DCPort     int    `json:"dc_port"`
-	AuthKeyB64 string `json:"auth_key_b64"`
-	FilePath   string `json:"file_path"`
-	FileID     int64  `json:"file_id"`
-	SkipParts  []int  `json:"skip_parts"`
-	Workers    int    `json:"workers"`
+	APIID      int           `json:"api_id"`
+	APIHash    string        `json:"api_hash"`
+	AccountKey string        `json:"account_key"`
+	DCID       int           `json:"dc_id"`
+	DCIP       string        `json:"dc_ip"`
+	DCPort     int           `json:"dc_port"`
+	AuthKeyB64 string        `json:"auth_key_b64"`
+	FilePath   string        `json:"file_path"`
+	FileID     int64         `json:"file_id"`
+	SkipParts  []int         `json:"skip_parts"`
+	Workers    int           `json:"workers"`
+	Tuning     *TuningConfig `json:"tuning,omitempty"`
 }
 
 // Event is streamed back to Python as NDJSON.
@@ -159,7 +170,26 @@ func UploadFileWithSenders(
 	if fileSize > 0 {
 		totalParts = int(math.Ceil(float64(fileSize) / float64(ChunkSize)))
 	}
-	isBig := fileSize > BigFileThreshold
+	bigThreshold := int64(BigFileThreshold)
+	inlineMaxSec := InlineFloodMaxSeconds
+	inlineMaxEvents := InlineFloodMaxEvents
+	if req.Tuning != nil {
+		if req.Tuning.GoBigFileThresholdMB >= 10 {
+			bigThreshold = int64(req.Tuning.GoBigFileThresholdMB) * 1024 * 1024
+		}
+		if req.Tuning.GoInlineFloodMaxSeconds >= 0 {
+			inlineMaxSec = float64(req.Tuning.GoInlineFloodMaxSeconds)
+		}
+		if req.Tuning.GoInlineFloodMaxEvents >= 1 {
+			inlineMaxEvents = req.Tuning.GoInlineFloodMaxEvents
+		}
+		accPacer.Configure(pacer.Config{
+			InitialPartInterval:  time.Duration(req.Tuning.GoInitialPartIntervalMs) * time.Millisecond,
+			MinPartIntervalClear: time.Duration(req.Tuning.GoMinPartIntervalMs) * time.Millisecond,
+			MaxPartInterval:      time.Duration(req.Tuning.GoMaxPartIntervalMs) * time.Millisecond,
+		})
+	}
+	isBig := fileSize > bigThreshold
 
 	completed := make(map[int]struct{}, totalParts)
 	var skipSet map[int]struct{}
@@ -327,12 +357,12 @@ func UploadFileWithSenders(
 
 						if waitDur, isFlood := tgerr.AsFloodWait(sendErr); isFlood {
 							waitSec := waitDur.Seconds()
-							if waitSec <= InlineFloodMaxSeconds {
+							if waitSec <= inlineMaxSec {
 								mu.Lock()
 								fileFloodEvents++
 								cnt := fileFloodEvents
 								mu.Unlock()
-								if cnt <= InlineFloodMaxEvents {
+								if cnt <= inlineMaxEvents {
 									accPacer.OnShortFlood(waitDur)
 									continue
 								}

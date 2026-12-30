@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from ..domain.engine_tuning import default_engine_tuning
 
 
 class ChatAliasPayload(BaseModel):
@@ -127,6 +129,7 @@ class SettingsPayload(BaseModel):
     bot_duty_active: int = Field(default=3, ge=1, le=64)
     bot_duty_shift_seconds: int = Field(default=480, ge=0, le=86400)
     bot_duty_rest_seconds: int = Field(default=480, ge=0, le=86400)
+    engine: dict[str, Any] = Field(default_factory=default_engine_tuning)
     watch_extensions: list[str] | None = None
     video_extensions: list[str] | None = None
     routes: list[FolderRoutePayload] = Field(default_factory=list)

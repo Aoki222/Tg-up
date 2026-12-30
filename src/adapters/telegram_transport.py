@@ -20,6 +20,7 @@ from telethon.tl.functions.help import GetConfigRequest
 from telethon.tl.types import InputFile, InputFileBig
 
 from ..domain import limits
+from ..domain.engine_tuning import normalize_engine_tuning
 from ..domain.task import Task
 from ..logger import get_logger
 from ..ports.transport import SendDisconnected, SendFailed, SendOk, SendOversized, SendResult, SendRetryLater
@@ -101,6 +102,8 @@ class _FastMessageError(Exception):
 class TelegramTransport:
     """一个 session 一个实例，不要多个 Worker 共用同一个 client。"""
 
+    _supports_engine_tuning = True
+
     def __init__(self, telegram_client, sender_pool=None):
         self.telegram_client = telegram_client
         self.sender_pool = sender_pool
@@ -113,12 +116,21 @@ class TelegramTransport:
         self._go_failures.pop(video_path, None)
         self._py_failures.pop(video_path, None)
 
-    def _can_use_go_engine(self, file_size: int, video_path: str) -> bool:
-        if get_upload_engine_mode() != "go":
+    def _can_use_go_engine(
+        self,
+        file_size: int,
+        video_path: str,
+        tuning: dict | None = None,
+    ) -> bool:
+        cfg = tuning or normalize_engine_tuning(None)
+        mode = str(cfg.get("upload_engine") or get_upload_engine_mode()).lower()
+        if get_upload_engine_mode() == "python" or mode != "go":
             return False
-        if file_size <= GO_BIG_FILE_THRESHOLD:
+        threshold_bytes = max(10, int(cfg.get("go_big_file_threshold_mb", 10))) * 1024 * 1024
+        if file_size <= threshold_bytes:
             return False
-        if self._go_failures.get(video_path, 0) >= GO_UPLOAD_ATTEMPTS:
+        max_go = max(1, int(cfg.get("go_upload_attempts", GO_UPLOAD_ATTEMPTS)))
+        if self._go_failures.get(video_path, 0) >= max_go:
             return False
         return hasattr(asyncio, "open_unix_connection") and Path(get_engine_socket_path()).exists()
 
@@ -159,6 +171,7 @@ class TelegramTransport:
         timeout_seconds: int,
         on_progress: Callable[[float, float], None] | None = None,
         fast_workers: int | None = None,
+        engine_tuning: dict | None = None,
     ) -> SendResult:
         """有封面则视频+图作为相册；相册时取第一条消息 id 当作视频消息。"""
         video_path = task.artifacts.video_path
@@ -176,9 +189,13 @@ class TelegramTransport:
             return SendDisconnected("Telegram client 未连接")
 
         video_size = Path(video_path).stat().st_size
+        tuning = normalize_engine_tuning(engine_tuning)
+        go_attempts = max(1, int(tuning["go_upload_attempts"]))
+        py_attempts = max(1, int(tuning["py_upload_attempts"]))
+        effective_workers = fast_workers if fast_workers is not None else int(tuning["fast_upload_workers"])
 
         while True:
-            use_go = self._can_use_go_engine(video_size, video_path)
+            use_go = self._can_use_go_engine(video_size, video_path, tuning)
             engine_label = "Go" if use_go else "Python FastTelethon"
             try:
                 result = await asyncio.wait_for(
@@ -186,8 +203,9 @@ class TelegramTransport:
                         task,
                         files,
                         on_progress,
-                        fast_workers=fast_workers,
+                        fast_workers=effective_workers,
                         use_go=use_go,
+                        tuning=tuning,
                     ),
                     timeout=timeout_seconds,
                 )
@@ -217,12 +235,12 @@ class TelegramTransport:
                     "Go 上传触发 FloodWait (%ss)，第 %s/%s 次失败，已保留 %s/%s 个分片: %s",
                     flood_error.seconds,
                     go_count,
-                    GO_UPLOAD_ATTEMPTS,
+                    go_attempts,
                     len(flood_error.interrupted.done),
                     flood_error.interrupted.total_parts,
                     video_path,
                 )
-                if go_count >= GO_UPLOAD_ATTEMPTS:
+                if go_count >= go_attempts:
                     logger.warning(
                         "Go 引擎已失败 %s 次，等待 FloodWait 后将切换至 Python FastTelethon 续传: %s",
                         go_count,
@@ -245,10 +263,10 @@ class TelegramTransport:
                     logger.warning(
                         "Go 分块上传失败，第 %s/%s 次: %s",
                         go_count,
-                        GO_UPLOAD_ATTEMPTS,
+                        go_attempts,
                         error,
                     )
-                    if go_count >= GO_UPLOAD_ATTEMPTS:
+                    if go_count >= go_attempts:
                         saved_partial = self._partial.get(video_path)
                         done_count = len(saved_partial.done) if saved_partial else 0
                         logger.warning(
@@ -271,10 +289,10 @@ class TelegramTransport:
                 logger.warning(
                     "FastTelethon 分块上传失败，第 %s/%s 次: %s",
                     py_count,
-                    PY_UPLOAD_ATTEMPTS,
+                    py_attempts,
                     error,
                 )
-                if py_count < PY_UPLOAD_ATTEMPTS:
+                if py_count < py_attempts:
                     continue
                 if large:
                     logger.warning("Go 与 Python 分块上传均已耗尽重试，标记失败等待手动重试: %s", video_path)
@@ -296,10 +314,10 @@ class TelegramTransport:
                     logger.warning(
                         "Go 上传超时，第 %s/%s 次: %s",
                         self._go_failures[video_path],
-                        GO_UPLOAD_ATTEMPTS,
+                        go_attempts,
                         video_path,
                     )
-                    if self._go_failures[video_path] <= GO_UPLOAD_ATTEMPTS:
+                    if self._go_failures[video_path] <= go_attempts:
                         continue
                 self._clear_engine_failures(video_path)
                 return SendFailed("上传超时，未自动重发以避免重复消息", retryable=False)
@@ -341,6 +359,7 @@ class TelegramTransport:
         on_progress: Callable[[float, float], None] | None,
         fast_workers: int | None = None,
         use_go: bool = False,
+        tuning: dict | None = None,
     ) -> SendResult:
         """先上传所有媒体句柄，再用同一次 send_file 提交单文件或相册。"""
         video_path = task.artifacts.video_path or files[0]
@@ -371,7 +390,8 @@ class TelegramTransport:
                     resume_parts = set(saved.done)
                 workers = slots if path == video_path else 1
                 try:
-                    if use_go and path == video_path and file_size > GO_BIG_FILE_THRESHOLD:
+                    go_threshold = max(10, int((tuning or {}).get("go_big_file_threshold_mb", 10))) * 1024 * 1024
+                    if use_go and path == video_path and file_size > go_threshold:
                         handle = await go_upload_file(
                             self.telegram_client,
                             path,
@@ -379,6 +399,7 @@ class TelegramTransport:
                             max_workers=workers,
                             file_id=resume_id,
                             skip_parts=resume_parts,
+                            tuning=tuning,
                         )
                     else:
                         handle = await fast_upload_file(

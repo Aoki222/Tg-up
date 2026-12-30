@@ -14,6 +14,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { authRequired, changeAdminPassword, changeAdminUsername, fetchAuthStatus, logoutAdmin, saveIdentity } from "../api";
 import ConfigPanel from "../components/ConfigPanel.vue";
+import EngineTuningPanel from "../components/EngineTuningPanel.vue";
 import { useTelegramIdentity } from "../composables/useTelegramIdentity";
 import { useUnmatchedPolling } from "../composables/useUnmatched";
 import { ENABLE_GOOGLE_DRIVE } from "../features";
@@ -39,12 +40,14 @@ const allSections = computed(() => [
   ...(ENABLE_GOOGLE_DRIVE ? [{ id: "drive", label: "Google Drive" }] : []),
   { id: "watch", label: t("settings.nav.watch") },
   { id: "process", label: t("settings.nav.process") },
+  { id: "engine", label: "引擎调优" },
 ]);
 
 type PanelId = "telegram" | "drive" | "watch" | "process";
 
 const route = useRoute();
 const tomlDirty = ref(false);
+const engineDirty = ref(false);
 
 const section = computed(() => {
   if (props.embedded) return localSection.value;
@@ -69,6 +72,7 @@ const sectionKeywords: Record<string, string[]> = {
   drive: ["drive", "google", "云端硬盘", "folder"],
   watch: ["监听", "目录", "observer", "path", "格式", "扩展名", "extension", "超时", "stable", "watch", "folder", "folders"],
   process: ["处理", "收尾", "封面", "缩略图", "preview", "说明", "caption", "归档", "archive", "切片", "slice", "并发", "concurrency", "重试", "retry", "超时", "timeout", "process", "order", "schedule", "processing"],
+  engine: ["引擎", "go", "python", "限流", "flood", "间隔", "interval", "workers", "断点", "续传", "调优", "engine", "pacer"],
 };
 
 const visibleSections = computed(() => {
@@ -197,7 +201,8 @@ function setSection(id: string): void {
   emit("section", id);
 }
 
-watch(tomlDirty, (value) => emit("update:dirty", value), { immediate: true });
+const anyDirty = computed(() => tomlDirty.value || engineDirty.value);
+watch(anyDirty, (value) => emit("update:dirty", value), { immediate: true });
 
 defineExpose({
   openRouteSettings,
@@ -205,7 +210,7 @@ defineExpose({
   submitToml: () => panelRef.value?.submit(),
   reloadToml: (force = true) => panelRef.value?.load(force),
   saving: computed(() => panelRef.value?.saving ?? false),
-  dirty: tomlDirty,
+  dirty: anyDirty,
 });
 </script>
 
@@ -243,7 +248,11 @@ defineExpose({
                 class="nav-count-badge"
               >{{ pathsCount }}</span>
               <span
-                v-else-if="item.id !== 'account' && tomlDirty"
+                v-else-if="item.id === 'engine' && engineDirty"
+                class="nav-dirty-dot"
+              ></span>
+              <span
+                v-else-if="item.id !== 'account' && item.id !== 'engine' && tomlDirty"
                 class="nav-dirty-dot"
               ></span>
             </button>
@@ -354,9 +363,15 @@ defineExpose({
           </div>
         </div>
 
+        <!-- 引擎参数控制台：独立单表驱动组件 -->
+        <EngineTuningPanel
+          v-if="section === 'engine'"
+          @update:dirty="engineDirty = $event"
+        />
+
         <!-- 其余配置项：调用 ConfigPanel -->
         <ConfigPanel
-          v-show="section !== 'account'"
+          v-show="section !== 'account' && section !== 'engine'"
           ref="panelRef"
           :panel="configPanelId"
           @update:dirty="tomlDirty = $event"

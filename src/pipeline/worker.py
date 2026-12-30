@@ -239,10 +239,13 @@ class UploadWorker:
                             hb_task.add_done_callback(hb_tasks.discard)
 
                 resume_failures = 0
+                send_kwargs: dict[str, object] = {"on_progress": on_upload_progress}
+                if getattr(self.transport, "_supports_engine_tuning", False):
+                    send_kwargs["engine_tuning"] = getattr(settings, "engine", None)
                 result = await self.transport.send(
                     task,
                     settings.upload_timeout_seconds,
-                    on_progress=on_upload_progress,
+                    **send_kwargs,
                 )
                 while isinstance(result, SendDisconnected):
                     resume_failures += 1
@@ -251,7 +254,7 @@ class UploadWorker:
                     result = await self.transport.send(
                         task,
                         settings.upload_timeout_seconds,
-                        on_progress=on_upload_progress,
+                        **send_kwargs,
                     )
                 if isinstance(result, SendOk):
                     owned = await self.task_repository.mark_task_succeeded(

@@ -201,6 +201,7 @@ async def go_upload_file(
     max_workers: int = 6,
     file_id: int | None = None,
     skip_parts: set[int] | None = None,
+    tuning: dict | None = None,
 ) -> InputFileBig:
     """通过 Unix Socket 调用 Go `tgup-engine` 上传大文件，返回 Telethon `InputFileBig`。
 
@@ -231,6 +232,15 @@ async def go_upload_file(
         "skip_parts": sorted(skip_parts) if skip_parts else [],
         "workers": max(1, int(max_workers)),
     }
+    if isinstance(tuning, dict) and tuning:
+        payload["tuning"] = {
+            "go_big_file_threshold_mb": int(tuning.get("go_big_file_threshold_mb", 10)),
+            "go_initial_part_interval_ms": int(tuning.get("go_initial_part_interval_ms", 32)),
+            "go_min_part_interval_ms": int(tuning.get("go_min_part_interval_ms", 15)),
+            "go_max_part_interval_ms": int(tuning.get("go_max_part_interval_ms", 250)),
+            "go_inline_flood_max_seconds": int(tuning.get("go_inline_flood_max_seconds", 15)),
+            "go_inline_flood_max_events": int(tuning.get("go_inline_flood_max_events", 20)),
+        }
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request_head = (
         f"POST /upload HTTP/1.0\r\n"

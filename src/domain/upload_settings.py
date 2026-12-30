@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
+from .engine_tuning import default_engine_tuning
 from .task import AfterSuccess
 
 
@@ -111,4 +113,6 @@ class UploadSettings:
     bot_duty_shift_seconds: int = 480
     # 下班后至少休息这么久，才可以再进下一班。
     bot_duty_rest_seconds: int = 480
+    # 引擎与限流调优参数（单表驱动，见 engine_tuning.py）
+    engine: dict[str, Any] = field(default_factory=default_engine_tuning)
 

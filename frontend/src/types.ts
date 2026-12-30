@@ -297,6 +297,29 @@ export interface UploadConfig {
   bot_duty_active?: number;
   bot_duty_shift_seconds?: number;
   bot_duty_rest_seconds?: number;
+  /** 上传引擎调优参数（单表驱动） */
+  engine?: Record<string, string | number>;
+  engine_schema?: EngineParamSpec[];
+}
+
+export interface EngineParamOption {
+  value: string;
+  label: string;
+}
+
+export interface EngineParamSpec {
+  key: string;
+  kind: "int" | "select";
+  default: string | number;
+  group: string;
+  group_label: string;
+  label: string;
+  description: string;
+  unit: string;
+  min: number | null;
+  max: number | null;
+  options: EngineParamOption[];
+  warning: string;
 }
 
 /** 机器人轮换的当前配置和这一班的状态。 */

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -128,6 +128,8 @@ class SettingsPublicModel(_Loose):
     bot_duty_active: int = 3
     bot_duty_shift_seconds: int = 480
     bot_duty_rest_seconds: int = 480
+    engine: dict[str, Any] = {}
+    engine_schema: list[dict[str, Any]] = []
     watch_extensions: list[str]
     routes: list[RoutePublicModel]
     chats: list[ChatPublicModel]

@@ -15,19 +15,47 @@ const (
 	MinPartIntervalClear     = 15 * time.Millisecond
 )
 
+// Config tunes per-account AIMD pacing thresholds.
+type Config struct {
+	InitialPartInterval  time.Duration
+	MinPartIntervalClear time.Duration
+	MaxPartInterval      time.Duration
+}
+
 // AccountPacer implements per-account AIMD pacing and a shared FloodWait backoff barrier.
 type AccountPacer struct {
-	mu           sync.Mutex
-	depth        int
-	partInterval time.Duration
-	floodUntil   time.Time
-	nextSendAt   time.Time
-	lastAdjustAt time.Time
+	mu               sync.Mutex
+	depth            int
+	partInterval     time.Duration
+	initialInterval  time.Duration
+	minClearInterval time.Duration
+	maxInterval      time.Duration
+	floodUntil       time.Time
+	nextSendAt       time.Time
+	lastAdjustAt     time.Time
 }
 
 func NewAccountPacer() *AccountPacer {
 	return &AccountPacer{
-		depth: DefaultDepth,
+		depth:            DefaultDepth,
+		initialInterval:  InitialSafePartInterval,
+		minClearInterval: MinPartIntervalClear,
+		maxInterval:      MaxPartInterval,
+	}
+}
+
+// Configure updates pacing bounds dynamically from per-request tuning.
+func (p *AccountPacer) Configure(cfg Config) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cfg.InitialPartInterval >= 0 {
+		p.initialInterval = cfg.InitialPartInterval
+	}
+	if cfg.MinPartIntervalClear >= 0 {
+		p.minClearInterval = cfg.MinPartIntervalClear
+	}
+	if cfg.MaxPartInterval > 0 {
+		p.maxInterval = cfg.MaxPartInterval
 	}
 }
 
@@ -72,11 +100,15 @@ func (p *AccountPacer) OnShortFlood(wait time.Duration) (actualWait time.Duratio
 			p.depth--
 		}
 		if p.partInterval <= 0 {
-			p.partInterval = InitialSafePartInterval
+			p.partInterval = p.initialInterval
 		} else {
 			next := time.Duration(float64(p.partInterval) * 1.25)
-			if next > MaxPartInterval {
-				next = MaxPartInterval
+			maxI := p.maxInterval
+			if maxI <= 0 {
+				maxI = MaxPartInterval
+			}
+			if next > maxI {
+				next = maxI
 			}
 			p.partInterval = next
 		}
@@ -94,7 +126,7 @@ func (p *AccountPacer) OnFileSuccess(totalParts int, hadFlood bool) {
 	defer p.mu.Unlock()
 	if p.partInterval > 0 {
 		next := time.Duration(float64(p.partInterval) * 0.90)
-		if next < MinPartIntervalClear {
+		if next < p.minClearInterval {
 			p.partInterval = 0
 		} else {
 			p.partInterval = next
