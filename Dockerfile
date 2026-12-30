@@ -8,7 +8,7 @@ COPY frontend/ ./
 RUN pnpm run build
 
 # --- Go 上传引擎 ---
-FROM golang:1.24-alpine AS go-engine
+FROM golang:1.26-alpine AS go-engine
 WORKDIR /engine
 COPY engine/ ./
 RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /tgup-engine ./cmd/tgup-engine
