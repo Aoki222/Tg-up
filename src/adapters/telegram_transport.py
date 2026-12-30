@@ -21,11 +21,20 @@ from ..domain.task import Task
 from ..logger import get_logger
 from ..ports.transport import SendDisconnected, SendFailed, SendOk, SendOversized, SendResult, SendRetryLater
 from ..utils.FastTelethon import UploadInterrupted, describe_taskgroup_error, upload_file as fast_upload_file
+from .go_upload_client import (
+    GO_BIG_FILE_THRESHOLD,
+    GoFloodWaitError,
+    get_engine_socket_path,
+    get_upload_engine_mode,
+    go_upload_file,
+)
 
 logger = get_logger(__name__)
 
 FAST_UPLOAD_WORKERS = 6
-FAST_UPLOAD_ATTEMPTS = 2
+FAST_UPLOAD_ATTEMPTS = 3
+GO_UPLOAD_ATTEMPTS = 3
+PY_UPLOAD_ATTEMPTS = 3
 # 大于这个大小的分块失败不再退回单连接 send_file。
 _NATIVE_FALLBACK_LIMIT = 20 * 1024 * 1024
 
@@ -94,6 +103,21 @@ class TelegramTransport:
         self.sender_pool = sender_pool
         self._partial: dict[str, UploadInterrupted] = {}
         self._partial_at: dict[str, float] = {}
+        self._go_failures: dict[str, int] = {}
+        self._py_failures: dict[str, int] = {}
+
+    def _clear_engine_failures(self, video_path: str) -> None:
+        self._go_failures.pop(video_path, None)
+        self._py_failures.pop(video_path, None)
+
+    def _can_use_go_engine(self, file_size: int, video_path: str) -> bool:
+        if get_upload_engine_mode() != "go":
+            return False
+        if file_size <= GO_BIG_FILE_THRESHOLD:
+            return False
+        if self._go_failures.get(video_path, 0) >= GO_UPLOAD_ATTEMPTS:
+            return False
+        return hasattr(asyncio, "open_unix_connection") and Path(get_engine_socket_path()).exists()
 
     def _remember_partial(self, video_path: str, interrupted: UploadInterrupted) -> None:
         self._prune_partial()
@@ -148,35 +172,92 @@ class TelegramTransport:
         if not self.telegram_client.is_connected():
             return SendDisconnected("Telegram client 未连接")
 
-        for attempt in range(1, FAST_UPLOAD_ATTEMPTS + 1):
+        video_size = Path(video_path).stat().st_size
+
+        while True:
+            use_go = self._can_use_go_engine(video_size, video_path)
+            engine_label = "Go" if use_go else "Python FastTelethon"
             try:
                 result = await asyncio.wait_for(
-                    self._send_fast(task, files, on_progress, fast_workers=fast_workers),
+                    self._send_fast(
+                        task,
+                        files,
+                        on_progress,
+                        fast_workers=fast_workers,
+                        use_go=use_go,
+                    ),
                     timeout=timeout_seconds,
                 )
                 self._forget_partial(video_path)
+                self._clear_engine_failures(video_path)
                 return result
             except UploadInterrupted as interrupted:
                 if _is_parts_invalid(interrupted):
                     self._forget_partial(video_path)
+                    self._clear_engine_failures(video_path)
                     return SendOversized(limits.PARTS_INVALID_REASON)
                 self._remember_partial(video_path, interrupted)
                 logger.warning(
-                    "FastTelethon 连接断开，已保留 %s/%s 个分片，等重连后继续: %s",
+                    "%s 连接断开，已保留 %s/%s 个分片，等重连后继续: %s",
+                    engine_label,
                     len(interrupted.done),
                     interrupted.total_parts,
                     video_path,
                 )
                 await self.invalidate_pool()
                 return SendDisconnected(str(interrupted))
+            except GoFloodWaitError as flood_error:
+                self._remember_partial(video_path, flood_error.interrupted)
+                self._go_failures[video_path] = self._go_failures.get(video_path, 0) + 1
+                go_count = self._go_failures[video_path]
+                logger.warning(
+                    "Go 上传触发 FloodWait (%ss)，第 %s/%s 次失败，已保留 %s/%s 个分片: %s",
+                    flood_error.seconds,
+                    go_count,
+                    GO_UPLOAD_ATTEMPTS,
+                    len(flood_error.interrupted.done),
+                    flood_error.interrupted.total_parts,
+                    video_path,
+                )
+                if go_count >= GO_UPLOAD_ATTEMPTS:
+                    logger.warning(
+                        "Go 引擎已失败 %s 次，等待 FloodWait 后将切换至 Python FastTelethon 续传: %s",
+                        go_count,
+                        video_path,
+                    )
+                return SendRetryLater(flood_error.seconds)
             except _FastUploadError as error:
                 if _is_parts_invalid(error):
                     logger.warning("文件分片超过 Telegram 上限，停止重试: %s", error)
+                    self._clear_engine_failures(video_path)
                     return SendOversized(limits.PARTS_INVALID_REASON)
                 if _is_disconnect_error(error):
-                    logger.warning("FastTelethon 连接断开，保持已完成分片，不立刻重传: %s", error)
+                    logger.warning("%s 连接断开，保持已完成分片，不立刻重传: %s", engine_label, error)
                     await self.invalidate_pool()
                     return SendDisconnected(str(error))
+
+                if use_go:
+                    self._go_failures[video_path] = self._go_failures.get(video_path, 0) + 1
+                    go_count = self._go_failures[video_path]
+                    logger.warning(
+                        "Go 分块上传失败，第 %s/%s 次: %s",
+                        go_count,
+                        GO_UPLOAD_ATTEMPTS,
+                        error,
+                    )
+                    if go_count >= GO_UPLOAD_ATTEMPTS:
+                        saved_partial = self._partial.get(video_path)
+                        done_count = len(saved_partial.done) if saved_partial else 0
+                        logger.warning(
+                            "Go 上传连续失败 %s 次，保留 %s 个分片，切换至 Python FastTelethon 重试: %s",
+                            go_count,
+                            done_count,
+                            video_path,
+                        )
+                    continue
+
+                self._py_failures[video_path] = self._py_failures.get(video_path, 0) + 1
+                py_count = self._py_failures[video_path]
                 large = _file_exceeds_native_fallback(video_path)
                 if not large and video_path in self._partial:
                     logger.warning(
@@ -186,32 +267,45 @@ class TelegramTransport:
                     return SendDisconnected(str(error))
                 logger.warning(
                     "FastTelethon 分块上传失败，第 %s/%s 次: %s",
-                    attempt,
-                    FAST_UPLOAD_ATTEMPTS,
+                    py_count,
+                    PY_UPLOAD_ATTEMPTS,
                     error,
                 )
-                if attempt < FAST_UPLOAD_ATTEMPTS:
+                if py_count < PY_UPLOAD_ATTEMPTS:
                     continue
                 if large:
-                    logger.warning("大文件分块上传失败，不回退原生单连接: %s", video_path)
-                    return SendFailed(str(error))
+                    logger.warning("Go 与 Python 分块上传均已耗尽重试，标记失败等待手动重试: %s", video_path)
+                    self._clear_engine_failures(video_path)
+                    return SendFailed(str(error), retryable=False)
                 logger.warning("FastTelethon 连续失败，回退原生 send_file: %s", video_path)
                 self._forget_partial(video_path)
+                self._clear_engine_failures(video_path)
                 return await self._send_native(task, files, timeout_seconds, on_progress)
             except _FastMessageError as error:
+                self._clear_engine_failures(video_path)
                 return _classify_send_error(error.__cause__ or error, "FastTelethon 消息提交失败")
             except FloodWaitError as flood_error:
                 return SendRetryLater(flood_error.seconds)
             except TimeoutError:
                 await self.invalidate_pool()
-                return SendFailed("FastTelethon 上传超时，未自动重发以避免重复消息")
+                if use_go:
+                    self._go_failures[video_path] = self._go_failures.get(video_path, 0) + 1
+                    logger.warning(
+                        "Go 上传超时，第 %s/%s 次: %s",
+                        self._go_failures[video_path],
+                        GO_UPLOAD_ATTEMPTS,
+                        video_path,
+                    )
+                    if self._go_failures[video_path] <= GO_UPLOAD_ATTEMPTS:
+                        continue
+                self._clear_engine_failures(video_path)
+                return SendFailed("上传超时，未自动重发以避免重复消息", retryable=False)
             except Exception as error:
                 if _is_disconnect_error(error):
                     return SendDisconnected(str(error))
-                logger.exception("FastTelethon 发送失败: %s", video_path)
+                logger.exception("%s 发送失败: %s", engine_label, video_path)
+                self._clear_engine_failures(video_path)
                 return SendFailed(str(error))
-
-        return SendFailed("FastTelethon 上传失败")
 
     async def _send_fast(
         self,
@@ -219,6 +313,7 @@ class TelegramTransport:
         files: list[str],
         on_progress: Callable[[float, float], None] | None,
         fast_workers: int | None = None,
+        use_go: bool = False,
     ) -> SendResult:
         """先上传所有媒体句柄，再用同一次 send_file 提交单文件或相册。"""
         video_path = task.artifacts.video_path or files[0]
@@ -249,18 +344,28 @@ class TelegramTransport:
                     resume_parts = set(saved.done)
                 workers = slots if path == video_path else 1
                 try:
-                    handle = await fast_upload_file(
-                        self.telegram_client,
-                        path,
-                        progress_callback=report,
-                        max_workers=workers,
-                        sender_pool=self.sender_pool,
-                        file_id=resume_id,
-                        skip_parts=resume_parts,
-                    )
+                    if use_go and path == video_path and file_size > GO_BIG_FILE_THRESHOLD:
+                        handle = await go_upload_file(
+                            self.telegram_client,
+                            path,
+                            progress_callback=report,
+                            max_workers=workers,
+                            file_id=resume_id,
+                            skip_parts=resume_parts,
+                        )
+                    else:
+                        handle = await fast_upload_file(
+                            self.telegram_client,
+                            path,
+                            progress_callback=report,
+                            max_workers=workers,
+                            sender_pool=self.sender_pool,
+                            file_id=resume_id,
+                            skip_parts=resume_parts,
+                        )
                 except UploadInterrupted:
                     raise
-                except FloodWaitError:
+                except (FloodWaitError, GoFloodWaitError):
                     raise
                 except Exception as error:
                     raise _FastUploadError(describe_taskgroup_error(error)) from error

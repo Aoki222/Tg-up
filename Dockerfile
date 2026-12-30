@@ -7,6 +7,12 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm run build
 
+# --- Go 上传引擎 ---
+FROM golang:1.24-alpine AS go-engine
+WORKDIR /engine
+COPY engine/ ./
+RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /tgup-engine ./cmd/tgup-engine
+
 # --- 运行镜像 ---
 FROM python:3.12-slim-bookworm
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
@@ -20,8 +26,9 @@ COPY pyproject.toml uv.lock ./
 COPY src ./src
 COPY upload.toml.example docker-entrypoint.sh ./
 COPY --from=frontend /web/dist ./frontend/dist
+COPY --from=go-engine /tgup-engine /usr/local/bin/tgup-engine
 
-RUN chmod +x /app/docker-entrypoint.sh \
+RUN chmod +x /usr/local/bin/tgup-engine /app/docker-entrypoint.sh \
     && uv sync --frozen --no-dev
 
 ARG BUILD_SHA="local_dev"

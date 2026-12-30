@@ -44,6 +44,16 @@ jobs:
           DATABASE_URL: postgresql://tg_up_test:tg_up_test_password@127.0.0.1:5432/tg_up_test
         run: uv run pytest -q
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Go Engine Tests
+        working-directory: engine
+        run: |
+          go mod tidy
+          go test -v ./...
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
