@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -216,6 +217,7 @@ async def go_upload_file(
     creds = extract_session_credentials(client)
     sock = socket_path or get_engine_socket_path()
 
+    effective_file_id = int(file_id) if file_id else (secrets.randbits(63) or 1)
     payload = {
         "api_id": creds.api_id,
         "api_hash": creds.api_hash,
@@ -225,7 +227,7 @@ async def go_upload_file(
         "dc_port": creds.dc_port,
         "auth_key_b64": creds.auth_key_b64,
         "file_path": str(path),
-        "file_id": int(file_id) if file_id else 0,
+        "file_id": effective_file_id,
         "skip_parts": sorted(skip_parts) if skip_parts else [],
         "workers": max(1, int(max_workers)),
     }
@@ -270,7 +272,7 @@ async def go_upload_file(
                 if progress_callback is not None:
                     progress_callback(int(event.get("uploaded", 0)), int(event.get("total", file_size)))
             elif ev_type == "done":
-                done_file_id = int(event["file_id"])
+                done_file_id = int(event.get("file_id") or effective_file_id)
                 done_total_parts = int(event.get("total_parts") or total_parts)
                 if progress_callback is not None:
                     progress_callback(file_size, file_size)

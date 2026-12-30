@@ -2,8 +2,10 @@ package uploader
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -145,6 +147,14 @@ func UploadFileWithSenders(
 		return Event{Type: "error", Error: fmt.Sprintf("stat file: %v", err)}
 	}
 	fileSize := stat.Size()
+	if req.FileID == 0 {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		req.FileID = int64(binary.LittleEndian.Uint64(b[:]) & 0x7fffffffffffffff)
+		if req.FileID == 0 {
+			req.FileID = 1
+		}
+	}
 	totalParts := 1
 	if fileSize > 0 {
 		totalParts = int(math.Ceil(float64(fileSize) / float64(ChunkSize)))
