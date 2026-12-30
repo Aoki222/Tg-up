@@ -183,11 +183,6 @@ func UploadFileWithSenders(
 		if req.Tuning.GoInlineFloodMaxEvents >= 1 {
 			inlineMaxEvents = req.Tuning.GoInlineFloodMaxEvents
 		}
-		accPacer.Configure(pacer.Config{
-			InitialPartInterval:  time.Duration(req.Tuning.GoInitialPartIntervalMs) * time.Millisecond,
-			MinPartIntervalClear: time.Duration(req.Tuning.GoMinPartIntervalMs) * time.Millisecond,
-			MaxPartInterval:      time.Duration(req.Tuning.GoMaxPartIntervalMs) * time.Millisecond,
-		})
 	}
 	isBig := fileSize > bigThreshold
 
@@ -245,6 +240,13 @@ func UploadFileWithSenders(
 	}
 
 	accPacer := pacers.Get(req.AccountKey)
+	if req.Tuning != nil {
+		accPacer.Configure(pacer.Config{
+			InitialPartInterval:  time.Duration(req.Tuning.GoInitialPartIntervalMs) * time.Millisecond,
+			MinPartIntervalClear: time.Duration(req.Tuning.GoMinPartIntervalMs) * time.Millisecond,
+			MaxPartInterval:      time.Duration(req.Tuning.GoMaxPartIntervalMs) * time.Millisecond,
+		})
+	}
 	depth := accPacer.CurrentDepth()
 	totalWorkers := len(senders) * depth
 	if totalWorkers < 1 {
