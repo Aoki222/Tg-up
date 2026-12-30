@@ -14,6 +14,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from telethon.errors import FloodWaitError, MediaInvalidError
+from telethon.tl.alltlobjects import LAYER
+from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
+from telethon.tl.functions.help import GetConfigRequest
 from telethon.tl.types import InputFile, InputFileBig
 
 from ..domain import limits
@@ -307,6 +310,30 @@ class TelegramTransport:
                 self._clear_engine_failures(video_path)
                 return SendFailed(str(error))
 
+    async def _restore_telethon_layer(self) -> None:
+        """Go 引擎连接时会协商自身 MTProto Layer；提交消息前将 auth_key 的 Layer 恢复为 Telethon 版本。"""
+        api_id = getattr(self.telegram_client, "api_id", None)
+        if not api_id or not callable(self.telegram_client):
+            return
+        try:
+            await self.telegram_client(
+                InvokeWithLayerRequest(
+                    LAYER,
+                    InitConnectionRequest(
+                        api_id=int(api_id),
+                        device_model="tg-up",
+                        system_version="Linux",
+                        app_version="1.0",
+                        system_lang_code="en",
+                        lang_pack="",
+                        lang_code="en",
+                        query=GetConfigRequest(),
+                    ),
+                )
+            )
+        except Exception as error:
+            logger.debug("恢复 Telethon MTProto Layer=%s 失败（忽略继续提交）: %s", LAYER, error)
+
     async def _send_fast(
         self,
         task: Task,
@@ -376,6 +403,8 @@ class TelegramTransport:
                 attributes_task.cancel()
             raise
         attributes = await attributes_task
+        if use_go:
+            await self._restore_telethon_layer()
 
         thumb_handle = await self._upload_thumb(
             video_path, page_path, need_preview=task.policy.need_preview, task_id=task.id
