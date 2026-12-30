@@ -185,7 +185,7 @@ async def test_large_file_chunk_failure_retries_fast_without_native(tmp_path: Pa
     result = await transport.send(_task(video), timeout_seconds=30)
     assert isinstance(result, SendFailed)
     assert client.calls == []
-    assert seen == [(77, {0, 1, 2}), (77, {0, 1, 2})]
+    assert seen == [(77, {0, 1, 2})] * 3
     assert set(transport._partial[str(video)].done) == {0, 1, 2}
 
 
