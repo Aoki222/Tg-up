@@ -19,10 +19,13 @@ def _part_number(value: object) -> int | None:
     return number if number > 0 else None
 
 
-def _board_item(row: dict, progress: UploadProgress | None) -> dict:
+def _board_item(row: dict, progress: UploadProgress | None, settings=None) -> dict:
     status = str(row.get("status") or "pending")
     if status == "retrying":
         status = "pending"
+    platform = row.get("platform") or "telegram"
+    dest_id = row.get("dest_id") or (str(row["chat_id"]) if row.get("chat_id") is not None else "")
+    dest_name = _resolve_dest_name(platform, str(dest_id), settings) if (settings is not None and dest_id) else ""
     item = {
         "id": int(row["id"]),
         "node_id": row.get("node_id"),
@@ -31,8 +34,9 @@ def _board_item(row: dict, progress: UploadProgress | None) -> dict:
         "folder_name": row.get("folder_name"),
         "status": status,
         "assigned_worker": row.get("assigned_worker") or row.get("assigned_bot"),
-        "platform": row.get("platform") or "telegram",
-        "dest_id": row.get("dest_id") or (str(row["chat_id"]) if row.get("chat_id") is not None else ""),
+        "platform": platform,
+        "dest_id": dest_id,
+        "dest_name": dest_name or None,
         "retry_count": int(row.get("retry_count") or 0),
         "max_retries": int(row.get("max_retries") or 3),
         "error": row.get("error_msg"),

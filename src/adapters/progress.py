@@ -19,6 +19,7 @@ logger = get_logger(__name__)
 
 # 断线重连中间大约二十多秒没有新回调，60 秒盖得住，又不会把已删除的进度留太久。
 PROGRESS_TTL_SECONDS = 60.0
+MAX_SSE_SUBSCRIBERS = 64
 
 
 class ProgressHub:
@@ -43,6 +44,8 @@ class ProgressHub:
             self._drop(int(task_id))
 
     def subscribe(self) -> asyncio.Queue[UploadProgress]:
+        while len(self._queues) >= MAX_SSE_SUBSCRIBERS:
+            self._queues.pop(0)
         queue: asyncio.Queue[UploadProgress] = asyncio.Queue(maxsize=256)
         self._queues.append(queue)
         return queue

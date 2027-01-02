@@ -13,6 +13,7 @@ let stopAuthWatch: (() => void) | null = null;
 
 async function refresh(): Promise<void> {
   if (authRequired.value) return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   if (inflight) return;
   inflight = true;
   try {
@@ -24,9 +25,18 @@ async function refresh(): Promise<void> {
   }
 }
 
+function onVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    void refresh();
+  }
+}
+
 function stopTimer(): void {
   stopAuthWatch?.();
   stopAuthWatch = null;
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
   window.clearInterval(timer);
   timer = 0;
 }
@@ -43,6 +53,9 @@ export function useUnmatchedPolling() {
     running = true;
     activeCount++;
     if (activeCount === 1) {
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVisibilityChange);
+      }
       if (authRequired.value) {
         stopAuthWatch?.();
         stopAuthWatch = watch(authRequired, (blocked) => {

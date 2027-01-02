@@ -1,25 +1,62 @@
 /**
- * 传输历史弹层：今天 / 累计口径、分页和本地过滤。
+ * 传输历史弹层：今天 / 累计口径、分页和服务端全文模糊检索。
  * 翻页时用 keepPreviousData 留着上一页，避免列表先被清空成「正在读取」。
  */
-import { computed, onMounted, ref, watch, type Ref } from "vue";
+import { computed, onUnmounted, ref, watch, type Ref } from "vue";
 import { keepPreviousData, useQuery } from "@tanstack/vue-query";
 import { fetchSuccessPage } from "../api";
 
 const SUCCESS_SCOPE_KEY = "uploader.success-scope";
 
-export function useSuccessHistory(successToday: Ref<number>) {
+export function useSuccessHistory(
+  successToday: Ref<number>,
+  successTotal?: Ref<number>,
+  nodeId?: Ref<string | null>,
+) {
   const successScope = ref<"today" | "all">(loadSuccessScope());
   const successCount = computed(() => successToday.value);
-  const successAllTotal = ref(0);
+  const successAllFallback = ref(0);
+  const successAllTotal = computed(() =>
+    successTotal ? successTotal.value : successAllFallback.value,
+  );
   const successOpen = ref(false);
   const successPage = ref(1);
   const successPageSize = 50;
   const successSearchText = ref("");
+  const debouncedQuery = ref("");
+  let searchTimer = 0;
+
+  watch(successSearchText, (value) => {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      debouncedQuery.value = value.trim();
+      successPage.value = 1;
+    }, 250);
+  });
+
+  onUnmounted(() => {
+    window.clearTimeout(searchTimer);
+  });
 
   const historyQuery = useQuery({
-    queryKey: computed(() => ["success-history", successScope.value, successPage.value] as const),
-    queryFn: () => fetchSuccessPage(successScope.value, successPage.value, successPageSize),
+    queryKey: computed(
+      () =>
+        [
+          "success-history",
+          successScope.value,
+          successPage.value,
+          nodeId?.value ?? null,
+          debouncedQuery.value,
+        ] as const,
+    ),
+    queryFn: () =>
+      fetchSuccessPage(
+        successScope.value,
+        successPage.value,
+        successPageSize,
+        nodeId?.value ?? null,
+        debouncedQuery.value || undefined,
+      ),
     placeholderData: keepPreviousData,
     enabled: computed(() => successOpen.value),
     staleTime: 0,
@@ -33,9 +70,10 @@ export function useSuccessHistory(successToday: Ref<number>) {
     Math.max(1, Math.ceil(successTotalRows.value / successPageSize)),
   );
 
+  // 服务端已按 q 检索全库；此处在防抖间隙即时过滤当前页以保持输入顺滑
   const filteredSuccessItems = computed(() => {
     const query = successSearchText.value.trim().toLowerCase();
-    if (!query) return successItems.value;
+    if (!query || query === debouncedQuery.value.toLowerCase()) return successItems.value;
     return successItems.value.filter(
       (item) =>
         item.file_name.toLowerCase().includes(query) ||
@@ -45,15 +83,6 @@ export function useSuccessHistory(successToday: Ref<number>) {
 
   function loadSuccessScope(): "today" | "all" {
     return localStorage.getItem(SUCCESS_SCOPE_KEY) === "all" ? "all" : "today";
-  }
-
-  async function refreshSuccessTotals(): Promise<void> {
-    try {
-      const dataAll = await fetchSuccessPage("all", 1, 1);
-      successAllTotal.value = dataAll.total;
-    } catch {
-      // 忽略异常
-    }
   }
 
   function onSuccessScopeChange(value: "today" | "all"): void {
@@ -70,10 +99,6 @@ export function useSuccessHistory(successToday: Ref<number>) {
     onSuccessScopeChange(next);
   }
 
-  function loadSuccess(): Promise<unknown> {
-    return historyQuery.refetch();
-  }
-
   function openSuccess(): void {
     successOpen.value = true;
     successPage.value = 1;
@@ -82,6 +107,7 @@ export function useSuccessHistory(successToday: Ref<number>) {
   function closeSuccess(): void {
     successOpen.value = false;
     successSearchText.value = "";
+    debouncedQuery.value = "";
   }
 
   async function shiftSuccessPage(step: number): Promise<void> {
@@ -90,18 +116,15 @@ export function useSuccessHistory(successToday: Ref<number>) {
     successPage.value = next;
   }
 
-  onMounted(() => {
-    void refreshSuccessTotals();
-  });
-
   watch(historyQuery.data, (data) => {
     if (!data || historyQuery.isPlaceholderData.value) return;
     if (data.page !== successPage.value) successPage.value = data.page;
-    if (successScope.value === "all") successAllTotal.value = data.total;
+    if (successScope.value === "all" && !debouncedQuery.value) {
+      successAllFallback.value = data.total;
+    }
   });
 
   watch(successCount, () => {
-    void refreshSuccessTotals();
     if (successOpen.value && successPage.value === 1) void historyQuery.refetch();
   });
 
@@ -120,7 +143,6 @@ export function useSuccessHistory(successToday: Ref<number>) {
     filteredSuccessItems,
     onSuccessScopeChange,
     toggleSuccessScope,
-    loadSuccess,
     openSuccess,
     closeSuccess,
     shiftSuccessPage,

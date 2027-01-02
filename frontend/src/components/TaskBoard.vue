@@ -6,6 +6,7 @@
 import { computed, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
+  cancelQueuedTask,
   deleteAllFailedTasks,
   deleteAllOversizedTasks,
   deleteFailedTask,
@@ -307,6 +308,19 @@ async function onSlice(id: number): Promise<void> {
   }
 }
 
+async function onCancel(id: number): Promise<void> {
+  if (failedBusy.value) return;
+  clearing.value = true;
+  try {
+    await cancelQueuedTask(id);
+    ElMessage.success(t("card.cancelled"));
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : t("card.cancelFailed"));
+  } finally {
+    clearing.value = false;
+  }
+}
+
 async function onContinueSlice(id: number): Promise<void> {
   if (failedBusy.value) return;
   slicingId.value = id;
@@ -378,6 +392,21 @@ async function onRemoveAll(): Promise<void> {
 
 async function onSliceBatch(ids: number[]): Promise<void> {
   if (failedBusy.value) return;
+  if (ids.length === 0) {
+    try {
+      await ElMessageBox.confirm(
+        `确定对全部 ${oversizedColumnTotal.value} 个过大视频开始批量切片？这会占用较高磁盘与 CPU。`,
+        t("board.sliceAll"),
+        {
+          type: "warning",
+          confirmButtonText: t("board.startSlice"),
+          cancelButtonText: t("common.cancel"),
+        },
+      );
+    } catch {
+      return;
+    }
+  }
   oversizedActing.value = true;
   try {
     const result = await sliceOversizedBatch(ids);
@@ -391,6 +420,21 @@ async function onSliceBatch(ids: number[]): Promise<void> {
 
 async function onDispatchBatch(ids: number[]): Promise<void> {
   if (failedBusy.value) return;
+  if (ids.length === 0) {
+    try {
+      await ElMessageBox.confirm(
+        `确定将全部 ${oversizedColumnTotal.value} 个过大文件交由个人号上传？`,
+        t("board.sendAllUser"),
+        {
+          type: "warning",
+          confirmButtonText: t("common.ok"),
+          cancelButtonText: t("common.cancel"),
+        },
+      );
+    } catch {
+      return;
+    }
+  }
   oversizedActing.value = true;
   try {
     const result = await dispatchOversizedBatch(ids);
@@ -405,6 +449,20 @@ async function onDispatchBatch(ids: number[]): Promise<void> {
 async function onRemoveOversizedSelected(): Promise<void> {
   const ids = [...oversizedIds.value];
   if (failedBusy.value || ids.length === 0) return;
+  try {
+    await ElMessageBox.confirm(
+      `确定清除选中的 ${ids.length} 条过大任务记录？（不会删除磁盘文件）`,
+      t("board.clearSelected", { n: ids.length }),
+      {
+        type: "warning",
+        confirmButtonText: t("common.clear"),
+        cancelButtonText: t("common.cancel"),
+        confirmButtonClass: "el-button--danger",
+      },
+    );
+  } catch {
+    return;
+  }
   oversizedActing.value = true;
   try {
     const result = await deleteSelectedOversizedTasks(ids);
@@ -666,6 +724,7 @@ async function onRemoveOversizedAll(): Promise<void> {
             :selected="section.key === 'oversized' ? oversizedIds.has(task.id) : selectedIds.has(task.id)"
             @retry="onRetry"
             @remove="onRemove"
+            @cancel="onCancel"
             @toggle="section.key === 'oversized' ? toggleOversized($event) : toggleSelect($event)"
             @dispatch="onDispatch"
             @slice="onSlice"

@@ -11,6 +11,7 @@
  */
 
 import { ref } from "vue";
+import { ElMessage } from "element-plus";
 import type { BoardTask } from "../types";
 import {
   formatBytes,
@@ -33,6 +34,7 @@ const { task, retrying, busy, selected, selectable, dispatching } = defineProps<
 const emit = defineEmits<{
   retry: [id: number];
   remove: [id: number];
+  cancel: [id: number];
   toggle: [id: number];
   dispatch: [id: number];
   slice: [id: number];
@@ -41,6 +43,22 @@ const emit = defineEmits<{
 
 const showErrorLog = ref(false);
 const moreOpen = ref(false);
+
+function destLabel(item: BoardTask): string {
+  if (item.dest_name) return item.dest_name;
+  return item.platform === "gdrive" ? "Google Drive" : "Telegram";
+}
+
+async function copyErrorLog(item: BoardTask): Promise<void> {
+  const text = item.error || item.message || "";
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success(t("card.copiedLog"));
+  } catch {
+    // 非 HTTPS 环境下可能无法访问 clipboard API
+  }
+}
 
 function pendingHint(item: BoardTask): string | null {
   const text = item.message || item.error || "";
@@ -117,7 +135,7 @@ function speedLabel(item: BoardTask): string {
           <label v-if="selectable" class="pick" @click.stop>
             <input type="checkbox" :checked="selected" @change="emit('toggle', task.id)" />
           </label>
-          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" title="VPS 节点">
+          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" :title="t('card.nodeTitle')">
             {{ task.node_id }}
           </span>
           <span v-if="task.assigned_worker" class="worker-chip">
@@ -139,7 +157,7 @@ function speedLabel(item: BoardTask): string {
       <div class="route-line truncate">
         <span>{{ t("card.source") }} <code>{{ task.folder_name || t("card.defaultFolder") }}</code></span>
         <span class="route-arrow">➔</span>
-        <span>{{ t("card.dest") }} <span class="dest-name font-medium">Telegram</span></span>
+        <span>{{ t("card.dest") }} <span class="dest-name font-medium">{{ destLabel(task) }}</span></span>
       </div>
 
       <!-- 进度条 (翠绿 #28995a) -->
@@ -187,7 +205,7 @@ function speedLabel(item: BoardTask): string {
         <div>
           <span>{{ t("card.source") }} <code class="code-oversized">{{ task.folder_name || t("card.defaultFolder") }}</code></span>
           <span class="route-arrow">➔</span>
-          <span>{{ t("card.dest") }} <span class="font-semibold">Telegram</span></span>
+          <span>{{ t("card.dest") }} <span class="font-semibold">{{ destLabel(task) }}</span></span>
         </div>
         <div class="hint-oversized">{{ oversizedHint(task) }}</div>
       </div>
@@ -290,7 +308,7 @@ function speedLabel(item: BoardTask): string {
         <div>
           <span>{{ t("card.source") }} <code class="code-failed">{{ task.folder_name || t("card.defaultFolder") }}</code></span>
           <span class="route-arrow">➔</span>
-          <span>{{ t("card.dest") }} <span class="font-semibold">Telegram</span></span>
+          <span>{{ t("card.dest") }} <span class="font-semibold">{{ destLabel(task) }}</span></span>
         </div>
         <div v-if="task.error || task.message" class="error-msg-box font-mono">
           {{ task.error || task.message }}
@@ -321,6 +339,14 @@ function speedLabel(item: BoardTask): string {
             @click="showErrorLog = !showErrorLog"
           >
             {{ showErrorLog ? t("card.hideLog") : t("card.showLog") }}
+          </button>
+          <button
+            v-if="task.error || task.message"
+            type="button"
+            class="btn-gray-outline card-secondary"
+            @click="copyErrorLog(task)"
+          >
+            {{ t("card.copyLog") }}
           </button>
         </div>
 
@@ -375,6 +401,15 @@ function speedLabel(item: BoardTask): string {
           >
             {{ task.status === 'preparing' ? t('card.makingCover') : t('card.waiting') }}
           </span>
+          <button
+            type="button"
+            class="btn-compact-clear"
+            :disabled="busy"
+            :title="t('card.cancel')"
+            @click="emit('cancel', task.id)"
+          >
+            {{ t("card.cancel") }}
+          </button>
         </div>
       </div>
 
@@ -398,7 +433,7 @@ function speedLabel(item: BoardTask): string {
           <label v-if="selectable" class="pick" @click.stop>
             <input type="checkbox" :checked="selected" @change="emit('toggle', task.id)" />
           </label>
-          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" title="VPS 节点">
+          <span v-if="task.node_id && task.node_id !== 'default'" class="worker-chip" :title="t('card.nodeTitle')">
             {{ task.node_id }}
           </span>
           <span v-if="task.assigned_worker" class="worker-chip">

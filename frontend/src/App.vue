@@ -40,20 +40,6 @@ import { elementLocale } from "./i18n";
 </style>
 
 <style>
-/* ── 全局弹窗样式：优化为 Apple 浮雕磨砂质感 ── */
-.session-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(22, 34, 25, 0.28);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
 .session-modal {
   width: min(560px, 100%);
   max-height: min(90vh, 840px);
@@ -61,5 +47,4 @@ import { elementLocale } from "./i18n";
   border-radius: var(--radius-xl, 16px);
   box-shadow: 0 24px 64px -12px rgba(18, 30, 20, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
-
 </style>

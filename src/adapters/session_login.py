@@ -70,6 +70,11 @@ def parse_proxy(proxy_url: str | None):
         if parsed.username or parsed.password:
             return ("http", host, port, True, parsed.username or "", parsed.password or "")
         return ("http", host, port)
+    if scheme in ("socks5", "socks5h", "socks4"):
+        proto = "socks4" if scheme == "socks4" else "socks5"
+        if parsed.username or parsed.password:
+            return (proto, host, port, True, parsed.username or "", parsed.password or "")
+        return (proto, host, port)
     return None
 
 

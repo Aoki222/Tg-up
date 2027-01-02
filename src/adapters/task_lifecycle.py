@@ -158,6 +158,30 @@ class TaskLifecycleMixin:
             await database.commit()
             return token if cursor.rowcount > 0 else None
 
+    async def cancel_queued_task(self, task_id: int) -> str:
+        """取消本机尚未开始上传的排队/截图任务（不删除磁盘文件）。"""
+        node_id = self._node_id()
+        async with get_db() as database:
+            cursor = await database.execute(
+                "SELECT status, node_id FROM upload_tasks WHERE id = ?",
+                (task_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return "not_found"
+            if str(row["node_id"] or "") != node_id:
+                return "wrong_node"
+            status = str(row["status"] or "")
+            if status not in {"preparing", "pending", "retrying"}:
+                return "not_queued"
+            deleted = await database.execute(
+                """DELETE FROM upload_tasks
+                   WHERE id = ? AND node_id = ? AND status IN ('preparing', 'pending', 'retrying')""",
+                (task_id, node_id),
+            )
+            await database.commit()
+            return "ok" if deleted.rowcount > 0 else "not_queued"
+
     async def park_oversized(self, task_id: int, error_message: str) -> None:
         """停在 oversized，清空归属，不增加 retry_count。"""
         async with get_db() as database:
@@ -443,7 +467,7 @@ class TaskLifecycleMixin:
                                THEN ?
                            ELSE ?
                        END
-                       WHERE id = ?""",
+                       WHERE id = ? AND status = 'preparing'""",
                     (
                         page_path,
                         actual_size,
@@ -472,7 +496,7 @@ class TaskLifecycleMixin:
                                THEN ?
                            ELSE ?
                        END
-                       WHERE id = ?""",
+                       WHERE id = ? AND status = 'preparing'""",
                     (page_path, limit, limit, oversized_note[:500], preview_note, task_id),
                 )
             await database.commit()

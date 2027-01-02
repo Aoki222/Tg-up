@@ -391,7 +391,7 @@ async def change_username(current_password: str, username: str) -> str:
 
 
 def attach_session_cookie(response: Response, raw: str, request: Request) -> None:
-    proto = request.headers.get("x-forwarded-proto", "").lower()
+    proto = request.headers.get("x-forwarded-proto", "").lower() if TRUST_PROXY else ""
     is_https = request.url.scheme == "https" or proto == "https"
     response.set_cookie(
         key=COOKIE_NAME,

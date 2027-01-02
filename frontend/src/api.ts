@@ -541,20 +541,41 @@ export async function deleteRoute(path: string): Promise<void> {
   clearSettingsCache();
 }
 
+export interface ClusterNodeInfo {
+  node_id: string;
+  display_name: string;
+  last_seen_at: string;
+}
+
+export async function fetchClusterNodes(): Promise<{
+  current_node_id: string;
+  nodes: ClusterNodeInfo[];
+}> {
+  const res = await apiClient.get<{ current_node_id: string; nodes: ClusterNodeInfo[] }>("/api/nodes");
+  return res.data;
+}
+
 export async function fetchStatusPage(
   status: "failed" | "oversized",
   page: number,
   pageSize = 50,
+  nodeId?: string | null,
 ): Promise<{ items: BoardTask[]; total: number; page: number; page_size: number }> {
-  const res = await apiClient.get(`/api/tasks/${status}`, {
-    params: { page, page_size: pageSize },
-  });
+  const params: Record<string, unknown> = { page, page_size: pageSize };
+  if (nodeId) params.node_id = nodeId;
+  const res = await apiClient.get(`/api/tasks/${status}`, { params });
   return res.data;
 }
 
-export async function fetchBoardTasks(): Promise<BoardSnapshot> {
-  const res = await apiClient.get<BoardSnapshot>("/api/tasks");
+export async function fetchBoardTasks(nodeId?: string | null): Promise<BoardSnapshot> {
+  const params: Record<string, unknown> = {};
+  if (nodeId) params.node_id = nodeId;
+  const res = await apiClient.get<BoardSnapshot>("/api/tasks", { params });
   return res.data;
+}
+
+export async function cancelQueuedTask(taskId: number): Promise<void> {
+  await apiClient.post(`/api/tasks/${taskId}/cancel`);
 }
 
 export async function retryBoardTask(taskId: number): Promise<string> {
@@ -674,10 +695,13 @@ export async function fetchSuccessPage(
   scope: "today" | "all",
   page: number,
   pageSize = 50,
+  nodeId?: string | null,
+  q?: string,
 ): Promise<SuccessPage> {
-  const res = await apiClient.get<SuccessPage>("/api/tasks/success", {
-    params: { scope, page, page_size: pageSize },
-  });
+  const params: Record<string, unknown> = { scope, page, page_size: pageSize };
+  if (nodeId) params.node_id = nodeId;
+  if (q && q.trim()) params.q = q.trim();
+  const res = await apiClient.get<SuccessPage>("/api/tasks/success", { params });
   return res.data;
 }
 

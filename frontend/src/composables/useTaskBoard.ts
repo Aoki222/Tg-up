@@ -23,11 +23,13 @@ const EMPTY_COUNTS: BoardCounts = {
 export function useTaskBoard() {
   const items = ref<BoardTask[]>([]);
   const counts = ref<BoardCounts>({ ...EMPTY_COUNTS });
+  const nodeId = ref<string | null>(null);
   const failedPage = ref(1);
   const oversizedPage = ref(1);
   const failedTotal = ref(0);
   const oversizedTotal = ref(0);
   const pageSize = 50;
+  let initialStatusLoaded = false;
   const ghosts = new Map<number, { task: BoardTask; hideAt: number }>();
 
   let pollTimer = 0;
@@ -256,6 +258,7 @@ export function useTaskBoard() {
 
   async function refresh(): Promise<void> {
     if (authRequired.value) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     // 上一轮还没回来就记一笔，结束后用最新页码再拉一次。
     if (boardFlight) {
       refreshAgain = true;
@@ -265,17 +268,26 @@ export function useTaskBoard() {
     const pollStartedAt = Date.now();
     const failedAt = failedPage.value;
     const oversizedAt = oversizedPage.value;
+    const activeNode = nodeId.value;
     try {
-      const [data, failed, oversized] = await Promise.all([
-        fetchBoardTasks(),
-        fetchStatusPage("failed", failedAt, pageSize),
-        fetchStatusPage("oversized", oversizedAt, pageSize),
+      const data = await fetchBoardTasks(activeNode);
+      const nextCounts = { ...EMPTY_COUNTS, ...data.counts };
+      const needFailed = !initialStatusLoaded || nextCounts.failed > 0 || failedAt > 1;
+      const needOversized = !initialStatusLoaded || nextCounts.oversized > 0 || oversizedAt > 1;
+      const [failed, oversized] = await Promise.all([
+        needFailed
+          ? fetchStatusPage("failed", failedAt, pageSize, activeNode)
+          : Promise.resolve({ items: [] as BoardTask[], total: 0, page: 1, page_size: pageSize }),
+        needOversized
+          ? fetchStatusPage("oversized", oversizedAt, pageSize, activeNode)
+          : Promise.resolve({ items: [] as BoardTask[], total: 0, page: 1, page_size: pageSize }),
       ]);
+      initialStatusLoaded = true;
       const failedPages = Math.max(1, Math.ceil(failed.total / pageSize));
       const oversizedPages = Math.max(1, Math.ceil(oversized.total / pageSize));
       if (failedPage.value > failedPages) failedPage.value = failedPages;
       if (oversizedPage.value > oversizedPages) oversizedPage.value = oversizedPages;
-      if (failedPage.value !== failedAt || oversizedPage.value !== oversizedAt) return;
+      if (failedPage.value !== failedAt || oversizedPage.value !== oversizedAt || nodeId.value !== activeNode) return;
       failedTotal.value = failed.total;
       oversizedTotal.value = oversized.total;
       const combined = [...data.items, ...failed.items, ...oversized.items];
@@ -303,12 +315,17 @@ export function useTaskBoard() {
         }
       }
       items.value = [...byId.values()];
-      counts.value = { ...EMPTY_COUNTS, ...data.counts };
+      counts.value = nextCounts;
     } catch {
       // 保留上一帧，避免轮询闪断清空看板
     } finally {
       boardFlight = false;
-      if (refreshAgain || failedPage.value !== failedAt || oversizedPage.value !== oversizedAt) {
+      if (
+        refreshAgain ||
+        failedPage.value !== failedAt ||
+        oversizedPage.value !== oversizedAt ||
+        nodeId.value !== activeNode
+      ) {
         refreshAgain = false;
         void refresh();
       }
@@ -465,9 +482,18 @@ export function useTaskBoard() {
     void refresh();
   }
 
+  function setNodeId(next: string | null): void {
+    nodeId.value = next;
+    failedPage.value = 1;
+    oversizedPage.value = 1;
+    initialStatusLoaded = false;
+    void refresh();
+  }
+
   return {
     items,
     counts,
+    nodeId,
     inFlightCount,
     queueCount,
     successToday,
@@ -479,5 +505,7 @@ export function useTaskBoard() {
     pageSize,
     setFailedPage,
     setOversizedPage,
+    setNodeId,
+    refresh,
   };
 }

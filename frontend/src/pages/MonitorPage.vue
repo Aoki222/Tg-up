@@ -4,18 +4,20 @@
  * 左右绝对等高、各自独立局部滑动，无整页滚动。
  */
 
-import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
-import WorkerPanel from "../components/WorkerPanel.vue";
 import TaskBoard from "../components/TaskBoard.vue";
-import SessionPanel from "../components/SessionPanel.vue";
-import DirectoryPolicyModal from "../components/DirectoryPolicyModal.vue";
-import ManualDispatchModal from "../components/ManualDispatchModal.vue";
-import SettingsPage from "./SettingsPage.vue";
 import WorkHeader from "../components/WorkHeader.vue";
 import WatchDock from "../components/WatchDock.vue";
-import { authRequired, clearSettingsCache, fetchAuthStatus, fetchSystemVersion, fetchWorkers } from "../api";
+import type SettingsPageComp from "./SettingsPage.vue";
+
+const WorkerPanel = defineAsyncComponent(() => import("../components/WorkerPanel.vue"));
+const SessionPanel = defineAsyncComponent(() => import("../components/SessionPanel.vue"));
+const DirectoryPolicyModal = defineAsyncComponent(() => import("../components/DirectoryPolicyModal.vue"));
+const ManualDispatchModal = defineAsyncComponent(() => import("../components/ManualDispatchModal.vue"));
+const SettingsPage = defineAsyncComponent(() => import("./SettingsPage.vue"));
+import { authRequired, clearSettingsCache, fetchAuthStatus, fetchClusterNodes, fetchSystemVersion, fetchWorkers, type ClusterNodeInfo } from "../api";
 import { useTaskBoard } from "../composables/useTaskBoard";
 import { useSuccessHistory } from "../composables/useSuccessHistory";
 import { useTelegramIdentity } from "../composables/useTelegramIdentity";
@@ -60,9 +62,11 @@ function getStoredDockWidth(): number {
 
 const dockWidth = ref(getStoredDockWidth());
 const isResizing = ref(false);
+let activeResizeCleanup: (() => void) | null = null;
 
 function onResizeStart(e: MouseEvent): void {
   e.preventDefault();
+  activeResizeCleanup?.();
   isResizing.value = true;
   document.body.style.userSelect = "none";
   document.body.style.cursor = "col-resize";
@@ -77,12 +81,17 @@ function onResizeStart(e: MouseEvent): void {
     dockWidth.value = newWidth;
   }
 
-  function onMouseUp(): void {
+  function cleanup(): void {
     isResizing.value = false;
     document.body.style.userSelect = "";
     document.body.style.cursor = "";
     window.removeEventListener("mousemove", onMouseMove);
     window.removeEventListener("mouseup", onMouseUp);
+    activeResizeCleanup = null;
+  }
+
+  function onMouseUp(): void {
+    cleanup();
     try {
       localStorage.setItem(DOCK_WIDTH_KEY, String(dockWidth.value));
     } catch {
@@ -90,6 +99,7 @@ function onResizeStart(e: MouseEvent): void {
     }
   }
 
+  activeResizeCleanup = cleanup;
   window.addEventListener("mousemove", onMouseMove);
   window.addEventListener("mouseup", onMouseUp);
 }
@@ -108,7 +118,7 @@ const settingsDirty = ref(false);
 const workerModalOpen = ref(false);
 const policyModalOpen = ref(false);
 const policyPath = ref("");
-const settingsRef = ref<InstanceType<typeof SettingsPage> | null>(null);
+const settingsRef = ref<InstanceType<typeof SettingsPageComp> | null>(null);
 let settingsHeld = false;
 const watchDockRef = ref<InstanceType<typeof WatchDock> | null>(null);
 const tomlSaving = computed(() => settingsRef.value?.saving ?? false);
@@ -128,6 +138,8 @@ watch(authRequired, (blocked) => {
     .catch(() => router.replace({ name: "login" }));
 });
 const versionInfo = ref<SystemVersionInfo | null>(null);
+const clusterNodes = ref<ClusterNodeInfo[]>([]);
+const currentNodeId = ref("");
 const workers = ref<WorkerSnapshot[]>([]);
 let workerTimer = 0;
 let pageActive = false;
@@ -142,6 +154,7 @@ async function refreshWorkers(): Promise<void> {
 }
 
 async function pollWorkersIfPanelIdle(): Promise<void> {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   if (workerModalOpen.value || (isPhone.value && phonePane.value === "workers")) {
     return;
   }
@@ -150,7 +163,9 @@ async function pollWorkersIfPanelIdle(): Promise<void> {
 
 const {
   items: boardItems,
+  nodeId: boardNodeId,
   successToday,
+  successTotal,
   failedPage,
   oversizedPage,
   failedTotal,
@@ -158,6 +173,7 @@ const {
   pageSize: boardPageSize,
   setFailedPage,
   setOversizedPage,
+  setNodeId: setBoardNodeId,
 } = useTaskBoard();
 
 const { files: unmatchedFiles } = useUnmatchedPolling();
@@ -180,7 +196,7 @@ const {
   openSuccess,
   closeSuccess,
   shiftSuccessPage,
-} = useSuccessHistory(successToday);
+} = useSuccessHistory(successToday, successTotal, boardNodeId);
 
 function applyDock(): void {
   isPhone.value = dockMedia.matches;
@@ -207,6 +223,7 @@ function activatePage(): void {
 function deactivatePage(): void {
   if (!pageActive) return;
   pageActive = false;
+  activeResizeCleanup?.();
   window.removeEventListener("keydown", onKeydown);
   if (workerTimer) {
     window.clearInterval(workerTimer);
@@ -220,6 +237,10 @@ onMounted(() => {
   void refreshIdentity();
   void fetchSystemVersion().then((info) => {
     versionInfo.value = info;
+  }).catch(() => undefined);
+  void fetchClusterNodes().then((res) => {
+    currentNodeId.value = res.current_node_id || "";
+    clusterNodes.value = res.nodes || [];
   }).catch(() => undefined);
 });
 
@@ -438,6 +459,7 @@ watch(
       if (wasOpen) void reloadWatch(false);
       return;
     }
+    showSessionForm.value = false;
     settingsHeld = true;
     settingsOpen.value = true;
     void nextTick(() => settingsRef.value?.setSection(requested));
@@ -460,12 +482,16 @@ watch(
       :success-count="successCount"
       :success-all-total="successAllTotal"
       :settings-dirty="settingsDirty"
+      :nodes="clusterNodes"
+      :current-node-id="currentNodeId"
+      :selected-node-id="boardNodeId"
       @toggle-dock="dockOpen = !dockOpen"
       @open-version="onVersionClick"
       @open-workers="workerModalOpen = true"
       @open-success="openSuccess"
       @toggle-scope="toggleSuccessScope()"
       @open-settings="openSettings('telegram')"
+      @select-node="setBoardNodeId($event)"
     />
 
     <p v-if="configured === false" class="setup-banner">
@@ -566,7 +592,7 @@ watch(
     ══════════════════════════════════════════════════════════ -->
     <Teleport to="body">
     <div v-if="settingsRendered" v-show="settingsOpen" class="settings-layer" @mousedown.self="closeSettings">
-      <div class="settings-modal" role="dialog" :aria-label="t('settings.dialog')" @mousedown.stop>
+      <div class="settings-modal" role="dialog" aria-modal="true" :aria-label="t('settings.dialog')" @mousedown.stop>
         <header class="settings-head">
           <div class="settings-head-left">
             <h2>{{ t("settings.heading") }}</h2>
@@ -598,8 +624,8 @@ watch(
 
     <!-- 添加 Session 弹窗 -->
     <Teleport to="body">
-      <div v-if="showSessionForm" class="session-overlay" @click.self="closeSessionForm">
-        <div class="session-modal" @click.stop>
+      <div v-if="showSessionForm" class="session-overlay" @mousedown.self="closeSessionForm">
+        <div class="session-modal" role="dialog" aria-modal="true" :aria-label="t('session.title')" @mousedown.stop>
           <SessionPanel @close="closeSessionForm" />
         </div>
       </div>
@@ -609,8 +635,8 @@ watch(
          传输历史记录模态弹窗 (History Stream Modal)
     ══════════════════════════════════════════════════════════ -->
     <Teleport to="body">
-      <div v-if="successOpen" class="session-overlay" @click.self="closeSuccess">
-        <div class="session-modal success-modal" role="dialog" :aria-label="t('history.dialog')" @click.stop>
+      <div v-if="successOpen" class="session-overlay" @mousedown.self="closeSuccess">
+        <div class="session-modal success-modal" role="dialog" aria-modal="true" :aria-label="t('history.dialog')" @mousedown.stop>
           <header class="success-head">
             <div class="success-head-left">
               <span class="success-badge-dot"></span>
@@ -688,8 +714,8 @@ watch(
          Worker 节点调度管理模态弹窗 (由顶栏「Worker 在线」呼出)
     ══════════════════════════════════════════════════════════ -->
     <Teleport to="body">
-      <div v-if="workerModalOpen" class="settings-layer" @click.self="workerModalOpen = false">
-        <div class="worker-modal panel-card" role="dialog" :aria-label="t('workers.dialog')" @click.stop>
+      <div v-if="workerModalOpen" class="settings-layer" @mousedown.self="workerModalOpen = false">
+        <div class="worker-modal panel-card" role="dialog" aria-modal="true" :aria-label="t('workers.dialog')" @mousedown.stop>
           <header class="worker-modal-head">
             <div class="worker-modal-head-left">
               <span class="worker-badge-dot"></span>

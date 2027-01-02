@@ -152,10 +152,7 @@ export function useWatchDock() {
       routes.value = settings.routes;
       watchEnabled.value = settings.watch_enabled !== false;
     } catch {
-      watchPaths.value = [];
-      pathInfos.value = [];
-      routes.value = [];
-      observerRoots.value = [];
+      // 瞬时网络抖动时保留上一帧目录列表，避免左侧栏闪空
     }
   }
 
@@ -250,8 +247,9 @@ export function useWatchDock() {
   }
 
   async function promptAddWatchPath(): Promise<void> {
+    let value = "";
     try {
-      const { value } = await ElMessageBox.prompt(
+      const res = await ElMessageBox.prompt(
         t("dock.addBody"),
         t("dock.addTitle"),
         {
@@ -265,24 +263,28 @@ export function useWatchDock() {
           },
         },
       );
-      if (value && value.trim()) {
-        const trimmed = value.trim();
-        const config = await fetchSettings();
-        const roots = [...(config.observer_roots || [])];
-        if (!roots.some((item) => samePath(item.path, trimmed))) {
-          roots.push(pausedObserverRoot(trimmed));
-          config.observer_roots = roots;
-          if (config.observer_paths) {
-            config.observer_paths = roots.map((item) => item.path);
-          }
-          await saveSettings(config);
-          await loadWatchPaths();
-          bumpTrees();
-          ElMessage.success(t("dock.added", { name: pathName(trimmed) }));
-        }
-      }
+      value = res.value || "";
     } catch {
-      // 用户取消输入
+      return;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    try {
+      const config = await fetchSettings(true);
+      const roots = [...(config.observer_roots || [])];
+      if (!roots.some((item) => samePath(item.path, trimmed))) {
+        roots.push(pausedObserverRoot(trimmed));
+        config.observer_roots = roots;
+        if (config.observer_paths) {
+          config.observer_paths = roots.map((item) => item.path);
+        }
+        await saveSettings(config);
+        await loadWatchPaths();
+        bumpTrees();
+        ElMessage.success(t("dock.added", { name: pathName(trimmed) }));
+      }
+    } catch (err) {
+      ElMessage.error(err instanceof Error ? err.message : t("dock.childFailed"));
     }
   }
 
@@ -300,7 +302,11 @@ export function useWatchDock() {
           distinguishCancelAndClose: true,
         },
       );
-      const config = await fetchSettings();
+    } catch {
+      return;
+    }
+    try {
+      const config = await fetchSettings(true);
       config.observer_roots = (config.observer_roots || []).filter((item) => !samePath(item.path, path));
       if (config.observer_paths) {
         config.observer_paths = config.observer_roots.map((item) => item.path);
@@ -314,8 +320,8 @@ export function useWatchDock() {
       await loadWatchPaths();
       bumpTrees();
       ElMessage.success(t("dock.removed", { name }));
-    } catch {
-      // 用户取消删除
+    } catch (err) {
+      ElMessage.error(err instanceof Error ? err.message : t("dock.childFailed"));
     }
   }
 

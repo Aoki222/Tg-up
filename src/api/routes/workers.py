@@ -6,6 +6,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi import Path as FastPath
 from pydantic import BaseModel, Field
 
+from ...adapters.db.shared_settings import push_hub_to_pg
 from ..app_auth import require_token
 
 
@@ -41,6 +42,7 @@ def register(app: FastAPI) -> None:
             current["bot_duty_rest_seconds"] = payload.rest_seconds
 
         hub.mutate(apply)
+        await push_hub_to_pg(hub)
         refresh = getattr(app.state, "refresh_duty", None)
         if callable(refresh):
             return await refresh()

@@ -3,14 +3,54 @@
 from __future__ import annotations
 
 import shutil
+import tomllib
 from pathlib import Path
 
 from ...config import get_node_id
 from ...database.connection import get_db, pool_is_open
 from ...domain.settings_hub import SettingsHub
+from ...domain.upload_toml import render_upload_toml
 from ...logger import get_logger
 
 logger = get_logger(__name__)
+
+# 仅在多节点间同步的集群级策略键；单机路径、并发与硬件调优保留各节点本地配置，防止多机互踩。
+_NODE_LOCAL_KEYS = frozenset({
+    "watch_enabled",
+    "observer_roots",
+    "observer_paths",
+    "observer_path",
+    "routes",
+    "page_dir",
+    "archive_dir",
+    "concurrency",
+    "engine",
+})
+
+
+def merge_shared_toml_into_local(local_text: str, remote_text: str) -> str:
+    """将远端共享策略合并到本地 upload.toml，严格保留本机的物理路径、路由、并发与引擎参数。"""
+    remote_clean = (remote_text or "").strip()
+    if not remote_clean:
+        return local_text
+    local_clean = (local_text or "").strip()
+    if not local_clean:
+        return remote_text
+    try:
+        local_data = tomllib.loads(local_clean)
+        remote_data = tomllib.loads(remote_clean)
+    except Exception:
+        logger.warning("解析本地或远端 upload.toml 失败，保留本地配置", exc_info=True)
+        return local_text
+
+    merged = dict(local_data)
+    for key, value in remote_data.items():
+        if key in _NODE_LOCAL_KEYS:
+            continue
+        merged[key] = value
+    if "chat_id" not in merged:
+        merged["chat_id"] = int(remote_data.get("chat_id", 0))
+    return render_upload_toml(merged)
 
 
 async def get_shared_revision() -> int | None:
@@ -81,10 +121,11 @@ async def bootstrap_shared_settings(hub: SettingsHub, node_id: str | None = None
 
     rev, content = existing
     current_text = hub.config_path.read_text(encoding="utf-8") if hub.config_path.is_file() else ""
-    if content.strip() and content != current_text:
-        _write_toml_atomic(hub.config_path, content)
+    merged = merge_shared_toml_into_local(current_text, content)
+    if merged.strip() and merged != current_text:
+        _write_toml_atomic(hub.config_path, merged)
         hub.reload_if_changed()
-        logger.info("启动时已从 PostgreSQL 同步共享上传策略 (revision=%s)", rev)
+        logger.info("启动时已从 PostgreSQL 合并共享上传策略 (revision=%s，保留本机路径与并发)", rev)
     setattr(hub, "_pg_revision", rev)
     return rev
 
@@ -117,11 +158,14 @@ async def sync_hub_from_pg_if_newer(hub: SettingsHub) -> bool:
             return False
         rev, content = loaded
         if content.strip():
-            _write_toml_atomic(hub.config_path, content)
+            current_text = hub.config_path.read_text(encoding="utf-8") if hub.config_path.is_file() else ""
+            merged = merge_shared_toml_into_local(current_text, content)
+            if merged.strip() and merged != current_text:
+                _write_toml_atomic(hub.config_path, merged)
             changed = hub.reload_if_changed()
             setattr(hub, "_pg_revision", rev)
             if changed:
-                logger.info("已从 PostgreSQL 热同步共享上传策略 (revision=%s)", rev)
+                logger.info("已从 PostgreSQL 热合并共享上传策略 (revision=%s，保留本机路径与并发)", rev)
             return changed
         setattr(hub, "_pg_revision", rev)
         return False

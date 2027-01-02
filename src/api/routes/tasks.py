@@ -94,6 +94,7 @@ def register(app: FastAPI) -> None:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=100),
         node_id: str | None = None,
+        q: str | None = None,
     ) -> dict:
         repo = app.state.task_repository
         if repo is None:
@@ -101,7 +102,7 @@ def register(app: FastAPI) -> None:
         if scope not in {"today", "all"}:
             raise HTTPException(status_code=400, detail="scope 只能是 today 或 all")
         rows, total = await repo.list_success_page(
-            scope=scope, page=page, page_size=page_size, node_id=node_id
+            scope=scope, page=page, page_size=page_size, node_id=node_id, q=q
         )
         hub = app.state.settings_hub
         settings = hub.get() if hub is not None else None
@@ -149,10 +150,11 @@ def register(app: FastAPI) -> None:
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
         rows, total = await repo.list_status_page(status, page, page_size, node_id=node_id)
+        settings = app.state.settings_hub.get() if app.state.settings_hub is not None else None
         return publish(
             StatusPageModel,
             {
-                "items": [_board_item(row, None) for row in rows],
+                "items": [_board_item(row, None, settings=settings) for row in rows],
                 "total": total,
                 "page": page,
                 "page_size": page_size,
@@ -186,7 +188,8 @@ def register(app: FastAPI) -> None:
         rows = await repo.list_board_tasks(node_id=node_id)
         counts = await repo.count_board_statuses(node_id=node_id)
         latest = {item.task_id: item for item in hub.snapshot()}
-        items = [_board_item(row, latest.get(int(row["id"]))) for row in rows]
+        settings = app.state.settings_hub.get() if app.state.settings_hub is not None else None
+        items = [_board_item(row, latest.get(int(row["id"])), settings=settings) for row in rows]
         return publish(BoardSnapshotModel, {"items": items, "counts": counts})
 
     def _wake_scheduler() -> None:
@@ -208,12 +211,23 @@ def register(app: FastAPI) -> None:
             _wake_scheduler()
         return {"ok": True, "retried": retried, "skipped": skipped, "parked": parked}
 
+    def _assert_local_node(row: dict | None) -> None:
+        if row is None:
+            return
+        row_node = str(row.get("node_id") or "").strip()
+        if row_node and row_node != "default" and row_node != get_node_id():
+            raise HTTPException(
+                status_code=409,
+                detail=f"该任务属于其他 VPS 节点 ({row_node})，请在对应节点操作",
+            )
+
     # 重试一条失败任务：failed → pending，retry_count 归零。
     @app.post("/api/tasks/{task_id}/retry", dependencies=[Depends(require_token)])
     async def retry_task(task_id: int) -> dict:
         repo = app.state.task_repository
         if repo is None:
             raise HTTPException(status_code=503, detail="任务仓库未就绪")
+        _assert_local_node(await repo.get_task_by_id(task_id))
         result = await repo.requeue_failed(task_id)
         if result == "not_found":
             raise HTTPException(status_code=404, detail="找不到任务")
@@ -236,6 +250,8 @@ def register(app: FastAPI) -> None:
         dispatch = app.state.dispatch_oversized
         if dispatch is None:
             raise HTTPException(status_code=503, detail="任务分发未就绪")
+        if app.state.task_repository is not None:
+            _assert_local_node(await app.state.task_repository.get_task_by_id(task_id))
         result = await dispatch(task_id)
         if result == "not_found":
             raise HTTPException(status_code=404, detail="找不到任务")
@@ -257,6 +273,8 @@ def register(app: FastAPI) -> None:
         slicer = app.state.slice_service
         if slicer is None:
             raise HTTPException(status_code=503, detail="切片未就绪")
+        if app.state.task_repository is not None:
+            _assert_local_node(await app.state.task_repository.get_task_by_id(task_id))
         result = await slicer.request(task_id, body.parts)
         if result == "not_found":
             raise HTTPException(status_code=404, detail="找不到任务")
@@ -459,6 +477,22 @@ def register(app: FastAPI) -> None:
         _forget_progress(removed)
         return {"ok": True, "deleted": deleted + cleared}
 
+    # 取消排队/截图中的任务（不删磁盘文件）。
+    @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(require_token)])
+    async def cancel_queued_task(task_id: int) -> dict:
+        repo = app.state.task_repository
+        if repo is None:
+            raise HTTPException(status_code=503, detail="任务仓库未就绪")
+        result = await repo.cancel_queued_task(task_id)
+        if result == "not_found":
+            raise HTTPException(status_code=404, detail="找不到任务")
+        if result == "wrong_node":
+            raise HTTPException(status_code=409, detail="该任务属于其他 VPS 节点，请在对应节点操作")
+        if result != "ok":
+            raise HTTPException(status_code=409, detail="只能取消排队中或准备中的任务")
+        _forget_progress([task_id])
+        return {"ok": True, "id": task_id, "cancelled": True}
+
     # 删除一条失败记录。进行中的任务不能删。
     @app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_token)])
     async def delete_task(task_id: int) -> dict:
@@ -468,6 +502,7 @@ def register(app: FastAPI) -> None:
         row = await repo.get_task_by_id(task_id)
         if row is None:
             raise HTTPException(status_code=404, detail="找不到任务")
+        _assert_local_node(row)
         slicer = app.state.slice_service
         removed: list[int] = []
         if row.get("parent_id"):

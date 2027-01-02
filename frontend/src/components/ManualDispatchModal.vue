@@ -11,8 +11,8 @@
  * 3. 【API 联动】调用 POST /api/tasks/dispatch，支持多文件批量入库，返回详尽的 dispatched / skipped 报告。
  */
 
-import { computed, ref, watch } from "vue";
-import { ElMessage, ElNotification } from "element-plus";
+import { computed, nextTick, ref, watch } from "vue";
+import { ElMessage, ElMessageBox, ElNotification } from "element-plus";
 import {
   dispatchManualTasks,
   fetchFsNodes,
@@ -146,14 +146,18 @@ async function loadFsTreeNode(node: any, resolve: (data: FsNode[]) => void): Pro
   try {
     const items = await fetchFsNodes(currentPath);
     resolve(items);
+    void nextTick(() => {
+      treeRef.value?.filter(filterText.value);
+    });
   } catch {
     resolve([]);
   }
 }
 
-// 节点是否禁用勾选（正在上传中、已分配或排队中的任务不允许重复勾选投递，超大文件需在看板处理）
+// 节点是否禁用勾选（正在上传中、已分配或排队中的任务、以及非目标扩展名不允许勾选）
 function isNodeDisabled(data: FsNode): boolean {
   if (data.is_dir) return false;
+  if (data.supported_ext === false) return true;
   return (
     data.task_status === "uploading" ||
     data.task_status === "assigned" ||
@@ -235,6 +239,21 @@ async function handleDispatch(): Promise<void> {
       ElMessage.warning(t("dispatch.needChat"));
       return;
     }
+    if (afterSuccess.value === "delete") {
+      try {
+        await ElMessageBox.confirm(
+          t("config.deleteConfirm"),
+          t("config.deleteConfirmTitle"),
+          {
+            confirmButtonText: t("common.ok"),
+            cancelButtonText: t("common.cancel"),
+            type: "warning",
+          },
+        );
+      } catch {
+        return;
+      }
+    }
     payload.chat_id = targetChatId.value;
     if (targetTopicId.value != null) {
       payload.topic_id = targetTopicId.value;
@@ -279,12 +298,14 @@ async function handleDispatch(): Promise<void> {
 </script>
 
 <template>
-  <div v-show="modelValue" class="dispatch-layer" @click.self="closeModal">
+  <Teleport to="body">
+  <div v-if="modelValue" class="dispatch-layer" @mousedown.self="closeModal">
     <div
       class="dispatch-modal"
       role="dialog"
+      aria-modal="true"
       :aria-label="t('dispatch.dialog')"
-      @click.stop
+      @mousedown.stop
     >
       <!-- ── 弹窗顶栏 ── -->
       <header class="dispatch-head">
@@ -613,6 +634,7 @@ async function handleDispatch(): Promise<void> {
       </div>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -622,7 +644,7 @@ async function handleDispatch(): Promise<void> {
 .dispatch-layer {
   position: fixed;
   inset: 0;
-  z-index: 1600;
+  z-index: 2050;
   display: flex;
   align-items: center;
   justify-content: center;

@@ -148,9 +148,15 @@ class TaskQueriesMixin:
                 return [int(row[0]) for row in await cursor.fetchall()]
 
     async def list_success_page(
-        self, *, scope: str, page: int, page_size: int, node_id: str | None = None
+        self,
+        *,
+        scope: str,
+        page: int,
+        page_size: int,
+        node_id: str | None = None,
+        q: str | None = None,
     ) -> tuple[list[dict], int]:
-        """成功记录分页。支持 node_id='all' 查看全集群汇总。"""
+        """成功记录分页。支持 node_id='all' 查看全集群汇总，支持 q 按文件名/目录服务端模糊检索。"""
         target_node = self._resolve_filter_node(node_id)
         where = """status = 'success'
                    AND NOT (parent_id IS NULL AND COALESCE(slice_parts, 0) > 0)"""
@@ -162,6 +168,11 @@ class TaskQueriesMixin:
             start_utc, end_utc = _local_today_utc_bounds()
             where += " AND finished_at >= ? AND finished_at < ?"
             params.extend([start_utc, end_utc])
+        search = q.strip() if isinstance(q, str) else ""
+        if search:
+            like = f"%{search}%"
+            where += " AND (file_name ILIKE ? OR COALESCE(folder_name, '') ILIKE ?)"
+            params.extend([like, like])
         offset = max(0, page - 1) * page_size
         async with get_db() as database:
             async with database.execute(
@@ -233,21 +244,31 @@ class TaskQueriesMixin:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
 
-    async def list_board_tasks(self, *, node_id: str | None = None) -> list[dict]:
-        """看板热快照：只含进行中的任务。支持 node_id='all' 查看全集群汇总。"""
+    async def list_board_tasks(
+        self, *, node_id: str | None = None, queue_limit: int = 200
+    ) -> list[dict]:
+        """看板热快照：全部在途任务 + 有上限的排队/截图任务，防止海量入库拖垮 API 与浏览器。"""
         target_node = self._resolve_filter_node(node_id)
-        where = "status IN ('preparing', 'pending', 'retrying', 'assigned', 'uploading')"
-        params: list[object] = []
-        if target_node is not None:
-            where += " AND node_id = ?"
-            params.append(target_node)
+        node_clause = " AND node_id = ?" if target_node is not None else ""
+        base_params: list[object] = [target_node] if target_node is not None else []
+        capped = max(20, int(queue_limit))
         async with get_db() as database:
             async with database.execute(
-                f"SELECT * FROM upload_tasks WHERE {where} ORDER BY id ASC",
-                params,
+                f"""SELECT * FROM upload_tasks
+                    WHERE status IN ('assigned', 'uploading'){node_clause}
+                    ORDER BY id ASC""",
+                base_params,
             ) as cursor:
-                active = [dict(row) for row in await cursor.fetchall()]
-        return active
+                inflight = [dict(row) for row in await cursor.fetchall()]
+            async with database.execute(
+                f"""SELECT * FROM upload_tasks
+                    WHERE status IN ('preparing', 'pending', 'retrying'){node_clause}
+                    ORDER BY id ASC
+                    LIMIT ?""",
+                [*base_params, capped],
+            ) as cursor:
+                queued = [dict(row) for row in await cursor.fetchall()]
+        return [*inflight, *queued]
 
     async def count_board_statuses(self, *, node_id: str | None = None) -> dict[str, int]:
         """看板列计数。支持 node_id='all' 查看全集群汇总。"""

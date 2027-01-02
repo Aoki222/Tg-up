@@ -37,7 +37,9 @@ def password_change_required(session: AdminSession, method: str, path: str) -> b
 
 
 async def require_token(request: Request) -> None:
-    """名字沿用 require_token，避免改遍现有 Depends。实现改为校验 session。"""
+    """名字沿用 require_token，避免改遍现有 Depends。若中间件已鉴权则直接复用，避免双重查询。"""
+    if getattr(request.state, "admin_id", None) is not None:
+        return
     session = await load_session(cookie_from(request))
     if session is None:
         raise HTTPException(status_code=401, detail="需要登录")

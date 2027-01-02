@@ -253,6 +253,22 @@ async function onRenameTopic(topicId: number): Promise<void> {
 
 async function onDeleteTopic(topicId: number): Promise<void> {
   if (topicChatId.value == null) return;
+  const topic = topicItems.value.find((item) => item.topic_id === topicId);
+  const label = topic?.title || `#${topicId}`;
+  try {
+    await ElMessageBox.confirm(
+      `确定永久删除 Telegram 话题「${label}」及其聊天记录？此操作不可撤销。`,
+      t("common.delete"),
+      {
+        type: "warning",
+        confirmButtonText: t("common.delete"),
+        cancelButtonText: t("common.cancel"),
+        confirmButtonClass: "el-button--danger",
+      },
+    );
+  } catch {
+    return;
+  }
   try {
     await deleteChatTopic(topicChatId.value, topicId);
     await reloadTopics(false);
@@ -326,17 +342,28 @@ async function syncChats(): Promise<void> {
   }
 }
 
-async function persistChatConfig(
-  previousChats: typeof form.chats,
-  previousRoutes: typeof form.routes,
+async function persistChatPatch(
+  mutator: (latest: UploadConfig) => void,
 ): Promise<void> {
   saving.value = true;
   try {
-    applyServer(await saveSettings({ ...form }));
+    const latest = await fetchSettings(true);
+    mutator(latest);
+    const saved = await saveSettings(latest);
+    form.chats = [...saved.chats];
+    form.routes = [...saved.routes];
+    form.revision = saved.revision;
+    if (!dirty.value) {
+      applyServer(saved);
+    } else {
+      // 仅同步 chats/routes 到基准快照，不强行覆盖其他 Tab 未保存的草稿
+      const base = JSON.parse(savedSnapshot.value || "{}");
+      base.chats = saved.chats;
+      base.routes = saved.routes;
+      savedSnapshot.value = JSON.stringify(base);
+    }
     ElMessage.success(t("config.chatsSaved"));
   } catch (error) {
-    form.chats = previousChats;
-    form.routes = previousRoutes;
     ElMessage.error(error instanceof Error ? error.message : t("config.chatsSaveFailed"));
   } finally {
     saving.value = false;
@@ -344,21 +371,40 @@ async function persistChatConfig(
 }
 
 async function pickChat(chat: DialogChat): Promise<void> {
-  // 将选中的群组加入配置，重复选择直接忽略，并立即写入 upload.toml。
+  // 将选中的群组加入配置，重复选择直接忽略，并仅提交群组变更，不影响其他 Tab 草稿。
   if (form.chats.some((item) => item.chat_id === chat.id)) return;
-  const previousChats = [...form.chats];
-  const previousRoutes = [...form.routes];
-  form.chats.push({ chat_id: chat.id, alias: "", title: chat.title });
-  await persistChatConfig(previousChats, previousRoutes);
+  await persistChatPatch((latest) => {
+    if (!latest.chats.some((item) => item.chat_id === chat.id)) {
+      latest.chats.push({ chat_id: chat.id, alias: "", title: chat.title });
+    }
+  });
 }
 
 async function removeChat(chatId: number): Promise<void> {
-  // 删除群组别名和相关路由，并立即写入 upload.toml。
-  const previousChats = [...form.chats];
-  const previousRoutes = [...form.routes];
-  form.chats = form.chats.filter((item) => item.chat_id !== chatId);
-  form.routes = form.routes.filter((item) => item.chat_id !== chatId);
-  await persistChatConfig(previousChats, previousRoutes);
+  const affectedRoutes = form.routes.filter((item) => item.chat_id === chatId);
+  const chatItem = form.chats.find((item) => item.chat_id === chatId);
+  const label = chatItem?.alias || chatItem?.title || String(chatId);
+  const routeNote = affectedRoutes.length > 0
+    ? `，同时会移除 ${affectedRoutes.length} 条关联目录路由`
+    : "";
+  try {
+    await ElMessageBox.confirm(
+      `确定移除群组「${label}」${routeNote}？`,
+      t("common.delete"),
+      {
+        type: "warning",
+        confirmButtonText: t("common.delete"),
+        cancelButtonText: t("common.cancel"),
+        confirmButtonClass: "el-button--danger",
+      },
+    );
+  } catch {
+    return;
+  }
+  await persistChatPatch((latest) => {
+    latest.chats = latest.chats.filter((item) => item.chat_id !== chatId);
+    latest.routes = latest.routes.filter((item) => item.chat_id !== chatId);
+  });
 }
 
 /** 当前表单是否有未保存的变更 */
@@ -1023,13 +1069,6 @@ defineExpose({
         </div>
       </template>
     </el-dialog>
-
-    <DirectoryPolicyModal
-      :model-value="stylePath !== ''"
-      :path="stylePath"
-      @update:model-value="stylePath = $event ? stylePath : ''"
-      @saved="load"
-    />
 
     <el-dialog v-model="showAddChat" :title="t('config.chatDialog')" width="440px" append-to-body>
       <p v-if="dialogReason" class="route-hint">{{ dialogReason }}</p>
@@ -2031,6 +2070,23 @@ defineExpose({
 }
 
 @media (max-width: 860px) {
+  .table-row-item,
+  .card-split-row,
+  .grid-layout-input-row,
+  .row-top-flex,
+  .path-card-item {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 10px;
+  }
+
+  .w-56,
+  .w-48,
+  .grid-spec-input {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
   .head {
     flex-wrap: wrap;
     gap: 8px;

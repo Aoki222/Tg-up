@@ -6,12 +6,14 @@
 import { computed, onMounted, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { fetchSettings, saveSettings } from "../api";
+import { t } from "../i18n";
 import type { EngineParamSpec, UploadConfig } from "../types";
 
 defineOptions({ name: "EngineTuningPanel" });
 
 const emit = defineEmits<{
   "update:dirty": [value: boolean];
+  saved: [];
 }>();
 
 const loading = ref(false);
@@ -55,7 +57,7 @@ async function load(force = false) {
     savedSnapshot.value = JSON.stringify(nextForm);
     syncDirty();
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : "加载引擎参数失败");
+    ElMessage.error(err instanceof Error ? err.message : t("engine.loadFailed"));
   } finally {
     loading.value = false;
   }
@@ -68,7 +70,7 @@ function resetDefaults() {
   }
   form.value = nextForm;
   syncDirty();
-  ElMessage.info("已恢复默认值，点击“保存参数”后生效");
+  ElMessage.info(t("engine.resetDone"));
 }
 
 async function onSave() {
@@ -94,9 +96,10 @@ async function onSave() {
       savedSnapshot.value = JSON.stringify(form.value);
     }
     syncDirty();
-    ElMessage.success("引擎参数已保存并热生效（下个上传任务生效）");
+    emit("saved");
+    ElMessage.success(t("engine.saved"));
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : "保存引擎参数失败");
+    ElMessage.error(err instanceof Error ? err.message : t("engine.saveFailed"));
   } finally {
     saving.value = false;
   }
@@ -105,28 +108,35 @@ async function onSave() {
 onMounted(() => {
   void load(false);
 });
+
+defineExpose({
+  submit: onSave,
+  load,
+  saving,
+  dirty: isDirty,
+});
 </script>
 
 <template>
   <div class="engine-tuning-root">
     <div class="engine-header-card">
       <div>
-        <h2 class="engine-title">上传引擎参数控制台</h2>
+        <h2 class="engine-title">{{ t("engine.title") }}</h2>
         <p class="engine-subtitle">
-          集中调教 Go 多核并发、FloodWait 限流恢复曲线与 3+3 容错续传。保存后对新发起的视频上传即时热生效，无需重启容器。
+          {{ t("engine.subtitle") }}
         </p>
       </div>
       <div class="engine-actions">
         <button type="button" class="cancel-pill-btn" :disabled="loading || saving" @click="resetDefaults">
-          一键恢复默认
+          {{ t("engine.reset") }}
         </button>
         <button type="button" class="save-pill-btn" :disabled="loading || saving || !isDirty" @click="onSave">
-          {{ saving ? "保存中..." : "保存参数" }}
+          {{ saving ? t("engine.saving") : t("engine.save") }}
         </button>
       </div>
     </div>
 
-    <div v-if="loading && !groups.length" class="engine-loading">正在加载参数定义...</div>
+    <div v-if="loading && !groups.length" class="engine-loading">{{ t("engine.loading") }}</div>
 
     <div v-for="grp in groups" :key="grp.group" class="engine-group-card">
       <div class="engine-group-title">{{ grp.label }}</div>
@@ -138,12 +148,12 @@ onMounted(() => {
               <code class="param-key">{{ spec.key }}</code>
             </div>
             <span class="param-default-badge">
-              默认: {{ spec.default }}{{ spec.unit ? ` ${spec.unit}` : "" }}
+              {{ t("engine.defaultBadge", { value: `${spec.default}${spec.unit ? ` ${spec.unit}` : ""}` }) }}
             </span>
           </div>
 
           <p class="param-desc">{{ spec.description }}</p>
-          <p v-if="spec.warning" class="param-warn">注意：{{ spec.warning }}</p>
+          <p v-if="spec.warning" class="param-warn">{{ t("engine.notice", { text: spec.warning }) }}</p>
 
           <div class="param-control-row">
             <select
@@ -168,7 +178,7 @@ onMounted(() => {
               />
               <span v-if="spec.unit" class="param-unit">{{ spec.unit }}</span>
               <span v-if="spec.min !== null && spec.max !== null" class="param-range">
-                范围 {{ spec.min }} ~ {{ spec.max }}
+                {{ t("engine.range", { min: spec.min, max: spec.max }) }}
               </span>
             </div>
           </div>
@@ -235,7 +245,7 @@ onMounted(() => {
 
 .engine-param-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: 12px;
 }
 

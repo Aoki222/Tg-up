@@ -116,13 +116,17 @@ def translate_sql(sql: str) -> str:
             out.append(f"${param_no}")
             idx += 1
             continue
+        if (ch == "C" or ch == "c") and sql[idx : idx + 17].upper() == "CURRENT_TIMESTAMP":
+            prev_ok = idx == 0 or not (sql[idx - 1].isalnum() or sql[idx - 1] == "_")
+            next_pos = idx + 17
+            next_ok = next_pos >= n or not (sql[next_pos].isalnum() or sql[next_pos] == "_")
+            if prev_ok and next_ok:
+                out.append(_UTC_NOW_SQL)
+                idx = next_pos
+                continue
         out.append(ch)
         idx += 1
-    rendered = "".join(out)
-    # 替换不在字符串内的 CURRENT_TIMESTAMP 为 UTC 标准时间文本，保持与历史字符串时间完全兼容
-    if "CURRENT_TIMESTAMP" in rendered.upper():
-        rendered = _CURRENT_TS_RE.sub(_UTC_NOW_SQL, rendered)
-    return rendered
+    return "".join(out)
 
 
 def _split_sql_statements(script: str) -> list[str]:
@@ -266,7 +270,10 @@ class PgConnection:
         pg_sql = translate_sql(stripped)
         args = tuple(params) if params is not None else ()
 
-        is_read = upper.startswith(("SELECT", "WITH", "SHOW", "EXPLAIN"))
+        is_write_cte = upper.startswith("WITH") and any(
+            kw in upper for kw in ("INSERT ", "UPDATE ", "DELETE ")
+        )
+        is_read = (upper.startswith(("SELECT", "SHOW", "EXPLAIN")) or (upper.startswith("WITH") and not is_write_cte))
         has_returning = "RETURNING" in upper
 
         if not is_read:
@@ -332,9 +339,9 @@ class PgConnection:
                 pass
 
     async def advisory_xact_lock(self, key: str) -> None:
-        """在当前事务中申请 PostgreSQL 咨询锁，事务提交/回滚时自动释放（防多机并发重复建话题）。"""
+        """在当前事务中申请 PostgreSQL 64 位咨询锁，事务提交/回滚时自动释放（防多机并发重复建话题）。"""
         await self._ensure_tx()
-        await self._conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", key)
+        await self._conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
 
 
 async def open_pool(path: str | Path | None = None) -> None:

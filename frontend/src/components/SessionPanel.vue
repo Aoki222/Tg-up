@@ -21,7 +21,6 @@
 
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
-import QRCode from "qrcode";
 import { t } from "../i18n";
 import {
   cancelSessionLogin,
@@ -176,6 +175,7 @@ async function showQr(result: SessionLoginResult): Promise<void> {
   if (!url || url === qrUrl.value) return;
   qrUrl.value = url;
   armQrCountdown(result.qr_expires_in ?? 0);
+  const { default: QRCode } = await import("qrcode");
   qrImage.value = await QRCode.toDataURL(url, {
     width: 260,
     margin: 2,
@@ -375,7 +375,7 @@ onUnmounted(() => {
       class="banner"
     >
       <template #title>{{ t("session.needApi") }}</template>
-      <router-link v-if="!props.forcedQr" to="/settings/account">{{ t("session.goSettings") }}</router-link>
+      <router-link v-if="!props.forcedQr" to="/settings/account" @click="close">{{ t("session.goSettings") }}</router-link>
     </el-alert>
     <el-form v-if="props.forcedQr && apiConfigured === false" label-position="top" class="form" @submit.prevent="saveApi">
       <el-form-item :label="t('settings.credentials.apiId')">

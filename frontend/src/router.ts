@@ -6,9 +6,10 @@
  */
 
 import { createRouter, createWebHistory } from "vue-router";
-import { authRequired, fetchAuthStatus, hasTelegramUser } from "./api";
-import LoginPage from "./pages/LoginPage.vue";
-import MonitorPage from "./pages/MonitorPage.vue";
+import { authRequired, fetchAuthStatus } from "./api";
+
+const LoginPage = () => import("./pages/LoginPage.vue");
+const MonitorPage = () => import("./pages/MonitorPage.vue");
 
 const router = createRouter({
   history: createWebHistory(),
@@ -39,10 +40,14 @@ function consoleReady(status: { authenticated: boolean; must_change_password: bo
   return Boolean(status?.authenticated && !status.must_change_password);
 }
 
-// 已经进过工作台之后，只改 ?settings= 这类查询时不要再整页送回登录。
+// 已经进过工作台之后，只改 ?settings= 这类查询时直接放行，不再每次阻塞请求 /api/auth/status。
 let admitted = false;
 
 router.beforeEach(async (to, from) => {
+  if (admitted && from.name === "monitor" && to.name === "monitor") {
+    authRequired.value = false;
+    return true;
+  }
   let status = null;
   try {
     status = await fetchAuthStatus();
@@ -50,16 +55,7 @@ router.beforeEach(async (to, from) => {
     status = null;
   }
   const ready = consoleReady(status);
-  const staying =
-    admitted && ready && from.name === "monitor" && to.name === "monitor";
-  if (staying) {
-    authRequired.value = false;
-    return true;
-  }
-  const userState = ready ? await hasTelegramUser() : false;
-  // 列表请求失败时沿用上一次的结论，避免一次失败就把人送回登录页。
-  const userReady = userState === null ? admitted : userState;
-  admitted = ready && userReady;
+  admitted = ready;
   authRequired.value = !admitted;
   if (to.name === "login") {
     if (admitted) return { name: "monitor" };

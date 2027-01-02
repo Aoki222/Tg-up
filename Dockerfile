@@ -23,13 +23,14 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
+
 COPY src ./src
 COPY upload.toml.example docker-entrypoint.sh ./
 COPY --from=frontend /web/dist ./frontend/dist
 COPY --from=go-engine /tgup-engine /usr/local/bin/tgup-engine
 
-RUN chmod +x /usr/local/bin/tgup-engine /app/docker-entrypoint.sh \
-    && uv sync --frozen --no-dev
+RUN chmod +x /usr/local/bin/tgup-engine /app/docker-entrypoint.sh
 
 ARG BUILD_SHA="local_dev"
 

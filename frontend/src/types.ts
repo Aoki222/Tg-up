@@ -56,6 +56,7 @@ export interface BoardTask {
   assigned_worker: string | null;
   platform: string;
   dest_id: string;
+  dest_name?: string | null;
   retry_count: number;
   max_retries: number;
   error: string | null;

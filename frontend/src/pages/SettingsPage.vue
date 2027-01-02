@@ -16,7 +16,6 @@ import { authRequired, changeAdminPassword, changeAdminUsername, fetchAuthStatus
 import ConfigPanel from "../components/ConfigPanel.vue";
 import EngineTuningPanel from "../components/EngineTuningPanel.vue";
 import { useTelegramIdentity } from "../composables/useTelegramIdentity";
-import { useUnmatchedPolling } from "../composables/useUnmatched";
 import { ENABLE_GOOGLE_DRIVE } from "../features";
 import { t } from "../i18n";
 
@@ -31,8 +30,8 @@ const emit = defineEmits<{
 }>();
 
 const panelRef = ref<InstanceType<typeof ConfigPanel> | null>(null);
+const engineRef = ref<InstanceType<typeof EngineTuningPanel> | null>(null);
 const localSection = ref("account");
-useUnmatchedPolling();
 
 const allSections = computed(() => [
   { id: "account", label: t("settings.nav.account") },
@@ -40,7 +39,7 @@ const allSections = computed(() => [
   ...(ENABLE_GOOGLE_DRIVE ? [{ id: "drive", label: "Google Drive" }] : []),
   { id: "watch", label: t("settings.nav.watch") },
   { id: "process", label: t("settings.nav.process") },
-  { id: "engine", label: "引擎调优" },
+  { id: "engine", label: t("settings.nav.engine") },
 ]);
 
 type PanelId = "telegram" | "drive" | "watch" | "process";
@@ -192,24 +191,41 @@ async function onLogout(): Promise<void> {
   await router.replace({ name: "login" });
 }
 
-function openRouteSettings(path: string): void {
-  panelRef.value?.openRouteSettings(path);
-}
-
 function setSection(id: string): void {
   localSection.value = id;
   emit("section", id);
+}
+
+async function onEngineSaved(): Promise<void> {
+  if (!tomlDirty.value) {
+    await panelRef.value?.load(true);
+  }
+}
+
+async function submitAll(): Promise<void> {
+  if (tomlDirty.value) {
+    await panelRef.value?.submit();
+  }
+  if (engineDirty.value) {
+    await engineRef.value?.submit();
+  }
+}
+
+async function reloadAll(force = true): Promise<void> {
+  await Promise.all([
+    panelRef.value?.load(force),
+    engineRef.value?.load(force),
+  ]);
 }
 
 const anyDirty = computed(() => tomlDirty.value || engineDirty.value);
 watch(anyDirty, (value) => emit("update:dirty", value), { immediate: true });
 
 defineExpose({
-  openRouteSettings,
   setSection,
-  submitToml: () => panelRef.value?.submit(),
-  reloadToml: (force = true) => panelRef.value?.load(force),
-  saving: computed(() => panelRef.value?.saving ?? false),
+  submitToml: submitAll,
+  reloadToml: reloadAll,
+  saving: computed(() => Boolean(panelRef.value?.saving || engineRef.value?.saving)),
   dirty: anyDirty,
 });
 </script>
@@ -363,10 +379,12 @@ defineExpose({
           </div>
         </div>
 
-        <!-- 引擎参数控制台：独立单表驱动组件 -->
+        <!-- 引擎参数控制台：使用 v-show 保活，防止切页丢改动或脏状态卡死 -->
         <EngineTuningPanel
-          v-if="section === 'engine'"
+          v-show="section === 'engine'"
+          ref="engineRef"
           @update:dirty="engineDirty = $event"
+          @saved="onEngineSaved"
         />
 
         <!-- 其余配置项：调用 ConfigPanel -->

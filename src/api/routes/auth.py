@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import time
 from collections import defaultdict
 from threading import Lock
@@ -21,9 +22,15 @@ _attempts: dict[str, list[float]] = defaultdict(list)
 _attempts_lock = Lock()
 _login_semaphore = asyncio.Semaphore(4)
 
-_GLOBAL_LOGIN_WINDOW = 10 * 60
-_GLOBAL_LOGIN_MAX = 10
-_global_attempts: list[float] = []
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_trusted_admin_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr in _TAILSCALE_NET
 
 
 class LoginBody(BaseModel):
@@ -41,6 +48,11 @@ class PasswordBody(BaseModel):
 class UsernameBody(BaseModel):
     current_password: str
     username: str
+
+
+_GLOBAL_LOGIN_WINDOW = 10 * 60
+_GLOBAL_LOGIN_MAX = 10
+_global_attempts: list[float] = []
 
 
 def _check_global_blocked() -> bool:
@@ -122,14 +134,15 @@ def register(app: FastAPI) -> None:
     async def login(payload: LoginBody, request: Request) -> JSONResponse:
         ip = admin_auth.client_ip(request) or "unknown"
         async with _login_semaphore:
-            if _check_global_blocked():
+            if not _is_trusted_admin_ip(ip) and _check_global_blocked():
                 raise HTTPException(status_code=429, detail="登录失败次数过多，接口已锁定，请稍后再试")
             if _too_many(ip):
                 raise HTTPException(status_code=429, detail="登录失败次数过多，请稍后再试")
             username = await admin_auth.verify_login(payload.username, payload.password)
             if username is None:
                 _record_fail(ip)
-                _record_global_fail()
+                if not _is_trusted_admin_ip(ip):
+                    _record_global_fail()
                 raise HTTPException(status_code=401, detail="用户名或密码不正确")
             _clear_fails(ip)
             _clear_global_fails()

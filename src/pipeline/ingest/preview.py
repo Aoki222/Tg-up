@@ -69,25 +69,38 @@ class PreviewPool:
         self.queue.put_nowait(job)
 
     async def run_forever(self) -> None:
+        workers = [
+            asyncio.create_task(self._worker_loop(), name=f"preview-worker-{idx}")
+            for idx in range(self.concurrency)
+        ]
+        self._inflight.update(workers)
         try:
-            while self._running:
-                job = await self.queue.get()
-                if job is None:
-                    self.queue.task_done()
-                    break
-                task = asyncio.create_task(self._run_guarded(job))
-                self._inflight.add(task)
+            await asyncio.gather(*workers)
         except asyncio.CancelledError:
-            pass
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        finally:
+            for worker in workers:
+                self._inflight.discard(worker)
+
+    async def _worker_loop(self) -> None:
+        while self._running:
+            job = await self.queue.get()
+            if job is None:
+                self.queue.task_done()
+                break
+            await self._run_guarded(job)
 
     async def stop(self) -> None:
         self._running = False
+        for _ in range(self.concurrency):
+            try:
+                self.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
         for task in list(self._inflight):
             task.cancel()
-        try:
-            self.queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
         if self._inflight:
             await asyncio.wait(self._inflight, timeout=3)
 

@@ -6,15 +6,22 @@ import asyncio
 import os
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
+from ...database.connection import get_db, pool_is_open
 from .. import version
 
 
 def register(app: FastAPI) -> None:
-    # 进程是否在听。不鉴权，给探活用。
+    # 进程与数据库连接池健康探活（不鉴权，供 Docker healthcheck 使用）。
     @app.get("/api/health")
     async def health() -> dict:
+        if pool_is_open():
+            try:
+                async with get_db() as db:
+                    await db.execute("SELECT 1")
+            except Exception as err:
+                raise HTTPException(status_code=503, detail=f"database unhealthy: {err}") from err
         return {"ok": True}
 
     # 当前版本与镜像标签比较（15 分钟内存缓存，不鉴权）

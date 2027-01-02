@@ -110,6 +110,7 @@ class GoEngineManager:
         self.socket_path = socket_path or get_engine_socket_path()
         self._process: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        _register_active_manager(self)
 
     def is_available(self) -> bool:
         if get_upload_engine_mode() != "go":
@@ -191,6 +192,30 @@ class GoEngineManager:
                     await proc.wait()
             logger.info("Go 上传引擎已停止")
 
+    async def ensure_running(self) -> bool:
+        """检测引擎是否存活，若已意外崩溃则自动拉起。"""
+        if not self.is_available():
+            return False
+        if self._process is not None and self._process.returncode is None and await self.health_check():
+            return True
+        logger.warning("检测到 Go 上传引擎未运行或已退出，尝试自动重启...")
+        return await self.start()
+
+
+_active_manager: GoEngineManager | None = None
+
+
+def _register_active_manager(manager: GoEngineManager) -> None:
+    global _active_manager
+    _active_manager = manager
+
+
+async def ensure_go_engine_running() -> bool:
+    """供上传调用前进行轻量自愈检查。"""
+    if _active_manager is None:
+        return Path(get_engine_socket_path()).exists()
+    return await _active_manager.ensure_running()
+
 
 async def go_upload_file(
     client,
@@ -250,7 +275,13 @@ async def go_upload_file(
         f"Connection: close\r\n\r\n"
     ).encode("ascii")
 
-    reader, writer = await asyncio.open_unix_connection(sock)
+    try:
+        reader, writer = await asyncio.open_unix_connection(sock)
+    except OSError:
+        if socket_path is None and _active_manager is not None and await _active_manager.ensure_running():
+            reader, writer = await asyncio.open_unix_connection(sock)
+        else:
+            raise
     try:
         writer.write(request_head)
         writer.write(body)
@@ -289,7 +320,7 @@ async def go_upload_file(
                 return InputFileBig(done_file_id, done_total_parts, path.name)
             elif ev_type == "flood_wait":
                 done_set = {int(p) for p in (event.get("done_parts") or [])}
-                ev_file_id = int(event.get("file_id") or file_id or 0)
+                ev_file_id = int(event.get("file_id") or effective_file_id)
                 ev_parts = int(event.get("total_parts") or total_parts)
                 seconds = max(1, int(event.get("seconds") or 15))
                 err_msg = str(event.get("error") or f"FloodWait {seconds}s")
@@ -299,7 +330,7 @@ async def go_upload_file(
                 raise GoFloodWaitError(seconds, interrupted)
             elif ev_type == "interrupted":
                 done_set = {int(p) for p in (event.get("done_parts") or [])}
-                ev_file_id = int(event.get("file_id") or file_id or 0)
+                ev_file_id = int(event.get("file_id") or effective_file_id)
                 ev_parts = int(event.get("total_parts") or total_parts)
                 err_msg = str(event.get("error") or "Go upload interrupted")
                 raise UploadInterrupted(

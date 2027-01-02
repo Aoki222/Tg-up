@@ -277,7 +277,7 @@ def test_client_ip_falls_back_to_x_real_ip_and_client_host(monkeypatch: pytest.M
     assert client_ip(req_direct) == "192.168.1.100"
 
 
-def test_attach_session_cookie_recognizes_forwarded_proto() -> None:
+def test_attach_session_cookie_recognizes_forwarded_proto(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import Request, Response
     from src.adapters.admin_auth import COOKIE_NAME, attach_session_cookie
 
@@ -289,6 +289,14 @@ def test_attach_session_cookie_recognizes_forwarded_proto() -> None:
             "headers": [(b"x-forwarded-proto", b"https")],
         }
     )
+    # 未开启 TRUST_PROXY 时不信任伪造的 x-forwarded-proto
+    monkeypatch.setattr("src.adapters.admin_auth.TRUST_PROXY", False)
+    res_untrusted = Response()
+    attach_session_cookie(res_untrusted, "test-token", req_https)
+    assert "secure" not in res_untrusted.headers.get("set-cookie", "").lower()
+
+    # 开启 TRUST_PROXY 时才识别 x-forwarded-proto: https
+    monkeypatch.setattr("src.adapters.admin_auth.TRUST_PROXY", True)
     res = Response()
     attach_session_cookie(res, "test-token", req_https)
     cookie_header = res.headers.get("set-cookie", "")

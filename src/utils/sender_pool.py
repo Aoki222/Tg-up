@@ -58,60 +58,86 @@ class SenderPool:
 
             now = time.monotonic()
             acquired: list[MTProtoSender] = []
+            expired: list[MTProtoSender] = []
+            reconnect_candidates: list[MTProtoSender] = []
 
-            # 1. 尝试从空闲连接中借用
-            while self._idle_senders and len(acquired) < count:
+            # 1. 尝试从空闲连接中借用（锁内不做网络 IO）
+            while self._idle_senders and len(acquired) + len(reconnect_candidates) < count:
                 sender, released_at = self._idle_senders.pop()
-
-                # 检查空闲超时：超时的连接静默释放并淘汰
                 if now - released_at > self.idle_timeout:
+                    expired.append(sender)
+                    continue
+                if sender.is_connected():
+                    acquired.append(sender)
+                    self._active_senders.add(sender)
+                else:
+                    reconnect_candidates.append(sender)
+
+            total_current = len(self._idle_senders) + len(self._active_senders) + len(reconnect_candidates)
+            needed = count - len(acquired) - len(reconnect_candidates)
+            can_create = max(0, self.max_senders - total_current)
+            to_create = min(max(0, needed), can_create)
+
+        # 锁外清理超时连接
+        for sender in expired:
+            try:
+                await sender.disconnect()
+            except Exception:
+                pass
+
+        # 锁外尝试重连断开的空闲连接
+        for sender in reconnect_candidates:
+            try:
+                dc = await self.client._get_dc(self.client.session.dc_id)
+                await sender.connect(
+                    self.client._connection(
+                        dc.ip_address,
+                        dc.port,
+                        dc.id,
+                        loggers=self.client._log,
+                        proxy=self.client._proxy,
+                        local_addr=getattr(self.client, "_local_addr", None),
+                    )
+                )
+                async with self._lock:
+                    if self._is_closed:
+                        await sender.disconnect()
+                        continue
+                    acquired.append(sender)
+                    self._active_senders.add(sender)
+            except Exception:
+                try:
+                    await sender.disconnect()
+                except Exception:
+                    pass
+                to_create += 1
+
+        # 锁外新建所需连接
+        if to_create > 0:
+            async with self._lock:
+                if self._is_closed:
+                    to_create = 0
+                else:
+                    total_now = len(self._idle_senders) + len(self._active_senders)
+                    to_create = min(to_create, max(0, self.max_senders - total_now), max(0, count - len(acquired)))
+
+        for _ in range(to_create):
+            try:
+                sender = await self._sender_factory(self.client)
+            except Exception as err:
+                logger.warning("SenderPool 额外上传连接建立失败: %s", err)
+                break
+            async with self._lock:
+                if self._is_closed:
                     try:
                         await sender.disconnect()
                     except Exception:
                         pass
-                    continue
-
-                # 检查连接存活度
-                if not sender.is_connected():
-                    # 尝试重连一次
-                    try:
-                        dc = await self.client._get_dc(self.client.session.dc_id)
-                        await sender.connect(
-                            self.client._connection(
-                                dc.ip_address,
-                                dc.port,
-                                dc.id,
-                                loggers=self.client._log,
-                                proxy=self.client._proxy,
-                                local_addr=getattr(self.client, "_local_addr", None),
-                            )
-                        )
-                    except Exception:
-                        try:
-                            await sender.disconnect()
-                        except Exception:
-                            pass
-                        continue
-
+                    break
                 acquired.append(sender)
                 self._active_senders.add(sender)
 
-            # 2. 如果不足，且总连接数未达到上限，新建连接补充
-            needed = count - len(acquired)
-            total_current = len(self._idle_senders) + len(self._active_senders)
-            can_create = max(0, self.max_senders - total_current)
-            to_create = min(needed, can_create)
-
-            for _ in range(to_create):
-                try:
-                    sender = await self._sender_factory(self.client)
-                    acquired.append(sender)
-                    self._active_senders.add(sender)
-                except Exception as err:
-                    logger.warning("SenderPool 额外上传连接建立失败: %s", err)
-                    break
-
-            return acquired
+        return acquired
 
     async def release(self, senders: list[MTProtoSender]) -> None:
         """归还借用的连接，存活且未满的放回空闲队列，损坏或多余的断开回收。"""

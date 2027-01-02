@@ -278,8 +278,8 @@ const previewHtml = computed(() => {
       "<pre class='preview-pre'>$1</pre>",
     )
     .replace(
-      /&lt;a href=&quot;(.*?)&quot;&gt;(.*?)&lt;\/a&gt;/gi,
-      "<a href='$1' target='_blank' class='preview-link'>$2</a>",
+      /&lt;a href=&quot;((?:https?|tg):\/\/[^&quot;\s]+)&quot;&gt;(.*?)&lt;\/a&gt;/gi,
+      "<a href='$1' target='_blank' rel='noopener noreferrer' class='preview-link'>$2</a>",
     )
     .replace(/\n/g, "<br/>");
 
@@ -296,8 +296,9 @@ async function onSave(): Promise<void> {
   }
   saving.value = true;
   try {
-    const config = await fetchSettings();
+    const config = await fetchSettings(true);
     const targetPath = props.path.trim();
+    const existingRoute = (config.routes || []).find((r) => samePath(r.path, targetPath));
 
     // 过滤掉原本可能存在的同一路径规则
     const updatedRoutes = (config.routes || []).filter(
@@ -313,7 +314,7 @@ async function onSave(): Promise<void> {
       const newRoute: FolderRouteItem = {
         path: targetPath,
         name: folderName.value,
-        enabled: true,
+        enabled: existingRoute ? existingRoute.enabled !== false : true,
         platform,
         dest_id: rawDest,
         chat_id: chatId,
@@ -433,8 +434,8 @@ function onClose(): void {
               {{ t("policy.inheritHint") }}
             </p>
 
-            <!-- 话题归属模式 -->
-            <div v-if="isTelegramDest" class="topic-box">
+            <!-- 话题归属模式（仅独立指定目标时生效） -->
+            <div v-if="destKey && isTelegramDest" class="topic-box">
               <span class="topic-sub-label">{{ t("policy.topicMode") }}</span>
               <div class="segmented-grid">
                 <button
@@ -497,6 +498,7 @@ function onClose(): void {
             </div>
           </div>
 
+          <template v-if="destKey">
           <div class="divider"></div>
 
           <!-- 2. 视频封面 / 缩略图生成 -->
@@ -688,6 +690,7 @@ function onClose(): void {
               <div class="preview-content" v-html="previewHtml"></div>
             </div>
           </div>
+          </template>
         </div>
 
         <!-- 弹窗底栏 -->

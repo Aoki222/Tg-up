@@ -611,6 +611,7 @@ class UploaderApplication(ApplicationRuntimeMixin):
                 await self._scheduler.stop()
             if self._uvicorn is not None:
                 self._uvicorn.should_exit = True
+            await self._go_engine.stop()
             await close_pool()
         except Exception:
             logger.exception("重启前停机失败，仍将拉起新进程")
@@ -620,6 +621,10 @@ class UploaderApplication(ApplicationRuntimeMixin):
         if os.environ.get("WATCHFILES_MANAGED"):
             logger.info("由外部进程管理器托管，直接退出")
             os._exit(0)
+        # 在 Docker 容器内（PID 1）直接退出交由 restart policy 拉起，避免子进程被内核随 PID 1 SIGKILL
+        if hasattr(os, "getpid") and os.getpid() == 1:
+            logger.info("检测到容器 PID 1，退出并交由容器重启策略拉起")
+            os._exit(1)
         argv = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
         kwargs: dict = {"cwd": str(PROJECT_DIR)}
         if sys.platform == "win32":

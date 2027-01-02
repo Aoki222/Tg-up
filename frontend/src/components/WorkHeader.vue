@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import type { ClusterNodeInfo } from "../api";
 import type { SystemVersionInfo } from "../types";
 import { locale, setLocale, t } from "../i18n";
 
@@ -17,6 +18,9 @@ defineProps<{
   successCount: number;
   successAllTotal: number;
   settingsDirty: boolean;
+  nodes?: ClusterNodeInfo[];
+  currentNodeId?: string;
+  selectedNodeId?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -26,7 +30,13 @@ const emit = defineEmits<{
   "open-success": [];
   "toggle-scope": [];
   "open-settings": [];
+  "select-node": [nodeId: string | null];
 }>();
+
+function onNodeChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  emit("select-node", value || null);
+}
 </script>
 
 <template>
@@ -57,6 +67,21 @@ const emit = defineEmits<{
         <span class="version-dot"></span>
         <span>{{ versionLabel }}</span>
       </button>
+
+      <select
+        v-if="nodes && nodes.length > 1"
+        class="version-pill"
+        :value="selectedNodeId || ''"
+        :aria-label="t('header.nodeSelect')"
+        :title="t('header.nodeSelect')"
+        @change="onNodeChange"
+      >
+        <option value="">{{ t("header.nodeLocal", { id: currentNodeId || "local" }) }}</option>
+        <option value="all">{{ t("header.nodeAll") }}</option>
+        <option v-for="n in nodes" :key="n.node_id" :value="n.node_id">
+          {{ n.display_name || n.node_id }}
+        </option>
+      </select>
     </div>
 
     <div class="telemetry-island">

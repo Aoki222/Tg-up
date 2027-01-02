@@ -208,7 +208,8 @@
   background: transparent;
 }
 
-.worker-modal :deep(.el-card__header) {
+.worker-modal :deep(.el-card__header),
+.phone-panel :deep(.el-card__header) {
   display: none;
 }
 

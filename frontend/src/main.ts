@@ -11,8 +11,45 @@
  */
 
 import { createApp } from "vue";
-import ElementPlus from "element-plus";
-import "element-plus/dist/index.css";
+import {
+  ElAlert,
+  ElButton,
+  ElCard,
+  ElCheckbox,
+  ElConfigProvider,
+  ElDialog,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElInputNumber,
+  ElLoading,
+  ElProgress,
+  ElRadioButton,
+  ElRadioGroup,
+  ElSwitch,
+  ElTag,
+  ElTree,
+} from "element-plus";
+import "element-plus/es/components/base/style/css";
+import "element-plus/es/components/alert/style/css";
+import "element-plus/es/components/button/style/css";
+import "element-plus/es/components/card/style/css";
+import "element-plus/es/components/checkbox/style/css";
+import "element-plus/es/components/dialog/style/css";
+import "element-plus/es/components/form/style/css";
+import "element-plus/es/components/form-item/style/css";
+import "element-plus/es/components/input/style/css";
+import "element-plus/es/components/input-number/style/css";
+import "element-plus/es/components/loading/style/css";
+import "element-plus/es/components/message/style/css";
+import "element-plus/es/components/message-box/style/css";
+import "element-plus/es/components/notification/style/css";
+import "element-plus/es/components/progress/style/css";
+import "element-plus/es/components/radio-button/style/css";
+import "element-plus/es/components/radio-group/style/css";
+import "element-plus/es/components/switch/style/css";
+import "element-plus/es/components/tag/style/css";
+import "element-plus/es/components/tree/style/css";
 import { VueQueryPlugin, QueryClient } from "@tanstack/vue-query";
 import App from "./App.vue";
 import router from "./router";
@@ -33,8 +70,28 @@ const app = createApp(App);
 
 app.use(VueQueryPlugin, { queryClient });
 
-// 语言包由 App 里的 ElConfigProvider 按当前选择提供，这里不再锁死 zh-cn。
-app.use(ElementPlus);
+// 按需注册全项目实际使用的 16 个 Element Plus 组件与指令，避免打包整库 1.27 MB。
+for (const comp of [
+  ElAlert,
+  ElButton,
+  ElCard,
+  ElCheckbox,
+  ElConfigProvider,
+  ElDialog,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElInputNumber,
+  ElProgress,
+  ElRadioButton,
+  ElRadioGroup,
+  ElSwitch,
+  ElTag,
+  ElTree,
+]) {
+  app.use(comp);
+}
+app.use(ElLoading);
 
 // 注册路由中枢
 app.use(router);

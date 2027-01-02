@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +26,9 @@ func main() {
 	ln, err := net.Listen("unix", *sockPath)
 	if err != nil {
 		log.Fatalf("listen unix %s: %v", *sockPath, err)
+	}
+	if err := os.Chmod(*sockPath, 0600); err != nil {
+		log.Printf("chmod 0600 %s failed: %v", *sockPath, err)
 	}
 	defer func() {
 		_ = ln.Close()
@@ -49,8 +54,11 @@ func main() {
 
 		flusher, _ := w.(http.Flusher)
 		enc := json.NewEncoder(w)
+		var emitMu sync.Mutex
 
 		emit := func(ev uploader.Event) {
+			emitMu.Lock()
+			defer emitMu.Unlock()
 			_ = enc.Encode(ev)
 			if flusher != nil {
 				flusher.Flush()
@@ -70,7 +78,9 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-stop
-		_ = srv.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
 	}()
 
 	log.Printf("tgup-engine listening on unix://%s", *sockPath)

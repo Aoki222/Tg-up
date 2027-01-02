@@ -38,7 +38,7 @@ export default defineConfig({
           ) {
             return "vue-vendor";
           }
-          if (id.includes("axios") || id.includes("qrcode")) {
+          if (id.includes("axios")) {
             return "net-utils";
           }
         },

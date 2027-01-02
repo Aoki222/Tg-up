@@ -21,6 +21,7 @@ class BoardTaskModel(_Loose):
     assigned_worker: str | None = None
     platform: str
     dest_id: str
+    dest_name: str | None = None
     retry_count: int
     max_retries: int
     error: str | None = None

@@ -293,12 +293,13 @@ func UploadFileWithSenders(
 			if expected > 0 {
 				var rErr error
 				n, rErr = io.ReadFull(io.NewSectionReader(f, offset, int64(expected)), buf[:expected])
-				if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+				if rErr != nil {
 					chunkPool.Put(bufPtr)
-					prodErr = fmt.Errorf("read part %d: %w", partIdx, rErr)
+					prodErr = fmt.Errorf("read part %d (expected %d, got %d): %w", partIdx, expected, n, rErr)
 					cancel()
 					return
 				}
+				dropFileCache(f, offset, int64(n))
 			}
 			select {
 			case partCh <- partTask{index: partIdx, bufPtr: bufPtr, length: n}:
@@ -506,9 +507,12 @@ func RunGotdUpload(ctx context.Context, req Request, pacers *pacer.Registry, emi
 
 		idx := i
 		go func(c *telegram.Client) {
+			var doneOnce sync.Once
+			markReady := func() { doneOnce.Do(readyWG.Done) }
+			defer markReady()
 			err := c.Run(uploadCtx, func(runCtx context.Context) error {
 				senders[idx] = &gotdSender{api: c.API()}
-				readyWG.Done()
+				markReady()
 				<-runCtx.Done()
 				return runCtx.Err()
 			})
@@ -531,6 +535,21 @@ func RunGotdUpload(ctx context.Context, req Request, pacers *pacer.Registry, emi
 
 	select {
 	case <-readyCh:
+		connMu.Lock()
+		cErr := connErr
+		connMu.Unlock()
+		if cErr != nil || uploadCtx.Err() != nil {
+			errMsg := "connection aborted"
+			if cErr != nil {
+				errMsg = cErr.Error()
+			}
+			return Event{Type: "interrupted", FileID: req.FileID, Error: errMsg}
+		}
+		for _, s := range senders {
+			if s == nil {
+				return Event{Type: "interrupted", FileID: req.FileID, Error: "incomplete sender initialization"}
+			}
+		}
 	case <-uploadCtx.Done():
 		connMu.Lock()
 		errMsg := "connection aborted"

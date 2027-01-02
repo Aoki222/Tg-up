@@ -152,20 +152,21 @@ class UploadWorker:
             self.task_queue.put_nowait(None)
         except asyncio.QueueFull:
             pass
-        if not self.background_tasks:
-            return
-        pending = set(self.background_tasks)
-        if in_flight_timeout > 0:
-            _, pending = await asyncio.wait(self.background_tasks, timeout=in_flight_timeout)
-        for unfinished in pending:
-            unfinished.cancel()
-        if self.background_tasks:
-            await asyncio.wait(self.background_tasks, timeout=2.0)
-        if hasattr(self.transport, "close"):
-            try:
-                await self.transport.close()
-            except Exception:
-                logger.debug("[%s] 关闭 transport 失败", self.worker_name, exc_info=True)
+        try:
+            if self.background_tasks:
+                pending = set(self.background_tasks)
+                if in_flight_timeout > 0:
+                    _, pending = await asyncio.wait(self.background_tasks, timeout=in_flight_timeout)
+                for unfinished in pending:
+                    unfinished.cancel()
+                if self.background_tasks:
+                    await asyncio.wait(self.background_tasks, timeout=2.0)
+        finally:
+            if hasattr(self.transport, "close"):
+                try:
+                    await self.transport.close()
+                except Exception:
+                    logger.debug("[%s] 关闭 transport 失败", self.worker_name, exc_info=True)
 
     async def process_single_task(self, task: Task) -> None:
         """执行单任务发送，并按 Transport 结果更新数据库、进度和重试状态。"""

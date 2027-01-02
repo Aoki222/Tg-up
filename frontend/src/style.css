@@ -82,6 +82,50 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* ── 通用排版与布局工具类（替代未安装 Tailwind 的实用类） ── */
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shrink-0 {
+  flex-shrink: 0;
+}
+
+.font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-sans {
+  font-family: -apple-system, BlinkMacSystemFont, "Geist", "Plus Jakarta Sans", "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif;
+}
+
+.font-medium {
+  font-weight: 500;
+}
+
+.font-semibold {
+  font-weight: 600;
+}
+
+.font-bold {
+  font-weight: 700;
+}
+
+.space-y-1 > * + * {
+  margin-top: 4px;
+}
+
+.space-y-4 > * + * {
+  margin-top: 16px;
+}
+
+.text-amber-900 {
+  color: #78350f;
+}
+
 /* ── Element Plus 润白浮雕定制 ───────────────────────────── */
 
 .el-card {

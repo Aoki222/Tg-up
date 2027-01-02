@@ -6,7 +6,7 @@ import { onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import ConsoleAuthCard from "../components/ConsoleAuthCard.vue";
 import SessionPanel from "../components/SessionPanel.vue";
-import { fetchAuthStatus, hasTelegramUser, type AuthStatus } from "../api";
+import { fetchAuthStatus, type AuthStatus } from "../api";
 import { locale, setLocale, t } from "../i18n";
 
 defineOptions({ name: "LoginPage" });
@@ -34,13 +34,8 @@ async function load(): Promise<void> {
     needsTelegram.value = false;
     return;
   }
-  const hasUser = await hasTelegramUser();
-  if (hasUser !== false) {
-    needsTelegram.value = false;
-    await router.replace({ name: "monitor" });
-    return;
-  }
-  needsTelegram.value = true;
+  needsTelegram.value = false;
+  await router.replace({ name: "monitor" });
 }
 
 onMounted(() => {
